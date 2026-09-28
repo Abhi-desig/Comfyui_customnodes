@@ -119,6 +119,38 @@ sudo systemctl enable --now comfy-controller.service
 journalctl -u comfy-controller.service -f
 ```
 
+## Will it finish? `comfyctl plan`
+
+Before committing a night of rented GPU time to a manifest, ask the one
+question that matters:
+
+```bash
+comfyctl plan --config /etc/comfy-controller/controller.env.yaml manifest.yaml \
+    --deadline 07:00 --gpu-hourly-rate 2.50
+```
+
+It estimates wall-clock time, judge spend, and GPU cost from the batch's own
+`run_log` history (median *and* p90 per-job duration, the observed QC-retry
+rate, and any observed prefilter short-circuit rate -- see `config/rubric.yaml`
+and `adapters/prefilter.py`), then prints a verdict against `--deadline HH:MM`
+(or `--hours N`): **fits comfortably**, **tight** (the median estimate clears
+it, the p90 tail doesn't), or **will not finish** -- with the concrete
+concurrency/asset-count/deadline changes that would fix it, not a bare "no".
+
+A workflow with no track record yet has no duration to measure, so `plan`
+refuses to guess one -- pass `--assume-seconds` explicitly, and the output
+says plainly which source (`history` vs `assumed`) backed each number, along
+with the sample size behind it. `--json` gives the same numbers for
+scripting, and the process exits non-zero exactly when the verdict is "will
+not finish", so it can gate an automated overnight start:
+
+```bash
+comfyctl plan --config ... manifest.yaml --deadline 07:00 --gpu-hourly-rate 2.50 \
+    && ops/launch_comfyui.sh && comfyctl run --config ... manifest.yaml
+```
+
+## Runbook
+
 A broken run at 2am or 8am: go straight to **[docs/runbook.md](docs/runbook.md)**
 — it has exact commands for telling a zombie from a slow render, reading
 the SQLite state, resuming, approving parked assets, and verifying the

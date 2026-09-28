@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
+import json
 import logging
 import sys
 import time
@@ -28,6 +30,7 @@ from .core.policy import CircuitBreaker, GlobalBreaker, RetryPolicy
 from .core.sequence import SequenceRepairPlanner
 from .manifest import ManifestError, load_manifest
 from .models import AssetState
+from .planner import PlanError
 from .ports import NotifierPort
 from .runner import BatchRunner, BudgetLimits, RunnerConfig, read_all_records
 from .supervisor import HealthSupervisor
@@ -315,6 +318,51 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_plan(args: argparse.Namespace) -> int:
+    """`comfyctl plan`: will this manifest finish by the deadline, and what
+    will it cost -- before anyone commits a night of GPU time to it.
+
+    Reuses the exact same config/manifest loading every other command uses
+    (so a plan is checked against the identical `workflow_dir`/
+    `max_frame_count` the real run would use), then hands off to
+    `planner.build_plan`, which does all the actual estimation and never
+    touches the network.
+    """
+    from .adapters.claude_judge import RubricConfig
+    from .planner import TokenAssumptions, build_plan, exit_code, plan_to_dict, render_text, resolve_deadline_hours
+
+    cfg = AppConfig.load(args.config)
+    assets = load_manifest(args.manifest, workflow_dir=cfg.workflow_dir, max_frame_count=cfg.max_frame_count)
+
+    rubric_path = Path(cfg.rubric_path)
+    rubric = RubricConfig.from_yaml(rubric_path) if rubric_path.exists() else RubricConfig()
+
+    concurrency = args.concurrency if args.concurrency is not None else cfg.concurrency
+    deadline_hours = resolve_deadline_hours(deadline=args.deadline, hours=args.hours, now=dt.datetime.now())
+
+    plan = build_plan(
+        assets,
+        db_path=cfg.db_path,
+        concurrency=concurrency,
+        rubric=rubric,
+        assume_seconds=args.assume_seconds,
+        gpu_hourly_rate=args.gpu_hourly_rate,
+        deadline_hours=deadline_hours,
+        token_assumptions=TokenAssumptions(
+            input_tokens_per_call=args.assume_input_tokens,
+            output_tokens_per_call=args.assume_output_tokens,
+            cache_read_tokens_per_call=args.assume_cache_read_tokens,
+            cache_creation_tokens_first_call=args.assume_cache_read_tokens,
+        ),
+    )
+
+    if args.json:
+        print(json.dumps(plan_to_dict(plan), indent=2))
+    else:
+        print(render_text(plan))
+    return exit_code(plan)
+
+
 def cmd_approve(args: argparse.Namespace) -> int:
     """Approve an asset (typically PARKED_APPROVAL) for regeneration.
 
@@ -416,6 +464,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_preflight.set_defaults(func=cmd_preflight)
 
+    p_plan = sub.add_parser(
+        "plan", help="Estimate whether a manifest will finish by a deadline, and what it will cost."
+    )
+    p_plan.add_argument("--config", required=True)
+    p_plan.add_argument("manifest")
+    p_plan.add_argument(
+        "--deadline", default=None, metavar="HH:MM", help="Wall-clock deadline (24h, local time), e.g. 07:00."
+    )
+    p_plan.add_argument(
+        "--hours", type=float, default=None, help="Deadline expressed as hours from now, instead of --deadline."
+    )
+    p_plan.add_argument(
+        "--concurrency", type=int, default=None, help="Override the config's concurrency for this estimate."
+    )
+    p_plan.add_argument(
+        "--assume-seconds", type=float, default=None,
+        help="Per-job duration to assume for a workflow with no run_log history. Required if any workflow "
+        "in the manifest has never been run before.",
+    )
+    p_plan.add_argument(
+        "--gpu-hourly-rate", type=float, default=None, help="USD/hour for the rented GPU pod, to estimate GPU spend."
+    )
+    p_plan.add_argument(
+        "--assume-input-tokens", type=int, default=1200,
+        help="Assumed input tokens per judge API call (default 1200).",
+    )
+    p_plan.add_argument(
+        "--assume-output-tokens", type=int, default=350,
+        help="Assumed output tokens per judge API call (default 350).",
+    )
+    p_plan.add_argument(
+        "--assume-cache-read-tokens", type=int, default=2500,
+        help="Assumed cached system-prompt tokens (rubric + exemplars) re-read on every judge call after "
+        "the first one in the batch (default 2500).",
+    )
+    p_plan.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of the summary.")
+    p_plan.set_defaults(func=cmd_plan)
+
     return parser
 
 
@@ -425,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ConfigError, ManifestError) as exc:
+    except (ConfigError, ManifestError, PlanError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
