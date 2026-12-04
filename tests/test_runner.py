@@ -486,6 +486,60 @@ async def test_supervisor_loop_touches_heartbeat_only_for_a_live_comfyui(tmp_pat
     assert hb.exists() is touched
 
 
+class _Alerts:
+    def __init__(self) -> None:
+        self.titles: list[str] = []
+
+    async def alert(self, title: str, detail: str) -> None:
+        self.titles.append(title)
+
+
+async def test_failed_relaunch_stops_the_run_with_an_alert(tmp_path):
+    """M7: ComfyUI is down and its relaunch fails -- the supervisor holds and
+    the run stops with an alert, instead of looping on a dead restart."""
+    class _DeadComfy(_ScriptedComfy):
+        async def is_responding(self) -> bool:
+            return False
+
+    async def no_sleep(_d: float) -> None:
+        return None
+
+    sup = HealthSupervisor(_DeadComfy(lambda *_: None), launch_argv=["/nonexistent"], hysteresis_n=1,
+                           sleep=no_sleep, marker_dir=tmp_path)
+    alerts = _Alerts()
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=sup, notifier=alerts,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=None, tick_interval_s=0.01),
+    )
+    await asyncio.wait_for(runner._supervisor_loop(), timeout=5.0)
+    await sup.aclose()
+    assert sup.held and runner._stop_event.is_set()
+    assert alerts.titles == ["ComfyUI supervisor holding"]
+
+
+async def test_supervisor_task_crash_alerts_and_stops_the_run():
+    """M7: an exception outside tick() used to end the supervisor task
+    silently while the workers carried on unwatched."""
+    class _Sup:
+        restart_count = 0
+
+        async def tick(self):
+            return None
+
+        @property
+        def held(self) -> bool:
+            raise RuntimeError("boom")
+
+    alerts = _Alerts()
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=_Sup(), notifier=alerts,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=None, tick_interval_s=0.01),
+    )
+    await asyncio.wait_for(runner._supervisor_loop(), timeout=5.0)
+    assert runner._stop_event.is_set()
+    assert alerts.titles == ["Supervisor crashed"]
+
+
 async def test_supervisor_keeps_heartbeat_fresh_during_one_long_job_but_not_forever(tmp_path):
     """H7: every worker waits on one 25-minute job, so no worker checkpoint
     fires, and a 20-minute stale limit used to kill this healthy run. The

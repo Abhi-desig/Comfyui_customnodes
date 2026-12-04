@@ -1207,6 +1207,17 @@ class BatchRunner:
     # ---------------------------------------------------------- supervision
 
     async def _supervisor_loop(self) -> None:
+        # If this task dies nothing watches ComfyUI any more: say so and stop the run.
+        try:
+            await self._supervise()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("supervisor_loop_crashed")
+            await self._safe_notify(
+                self.notifier.alert, "Supervisor crashed", f"{type(exc).__name__}: {exc}; stopping the run"
+            )
+            self._stop_event.set()
+
+    async def _supervise(self) -> None:
         prior_restarts = getattr(self.supervisor, "restart_count", 0)
         while not self._stop_event.is_set():
             await self._sleep(self.config.tick_interval_s)
@@ -1237,8 +1248,8 @@ class BatchRunner:
 
             if getattr(self.supervisor, "held", False):
                 await self._safe_notify(
-                    self.notifier.alert, "Restart intensity ceiling hit",
-                    "ComfyUI supervisor is holding; stopping the run for operator intervention.",
+                    self.notifier.alert, "ComfyUI supervisor holding",
+                    "Restart limit hit or a relaunch failed; stopping the run for operator intervention.",
                 )
                 self._stop_event.set()
                 return

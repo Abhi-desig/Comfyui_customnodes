@@ -227,6 +227,21 @@ async def test_restart_count_never_goes_down(tmp_path):
         await _teardown(fc, client, sup)
 
 
+async def test_failed_relaunch_holds_instead_of_raising(tmp_path):
+    """M7: a relaunch that raises used to escape restart() and leave nobody
+    owning ComfyUI; it must hold, like the intensity ceiling."""
+    async def fake_sleep(_d: float) -> None:
+        return None
+
+    fc, client = await _make_pair()
+    sup = HealthSupervisor(client, launch_argv=["/nonexistent"], sleep=fake_sleep, marker_dir=tmp_path)
+    try:
+        assert await sup.restart("x") is False
+        assert sup.held is True
+    finally:
+        await _teardown(fc, client, sup)
+
+
 # -------------------------------------------------------------------- guard node
 
 

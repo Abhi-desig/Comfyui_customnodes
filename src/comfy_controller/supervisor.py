@@ -132,7 +132,7 @@ class HealthSupervisor:
 
     @property
     def held(self) -> bool:
-        """True once the intensity ceiling has been hit. It is in memory only:
+        """True once the intensity ceiling is hit or a relaunch fails. In memory only:
         it lasts for this run, and a fresh controller process starts clear."""
         return self._held
 
@@ -296,7 +296,13 @@ class HealthSupervisor:
             logger.warning("restarting_comfyui", reason=reason, backoff_s=delay)
             await self._sleep(delay)
 
-            await self._do_restart(reason)
+            try:
+                await self._do_restart(reason)
+            except Exception:
+                # No ComfyUI and no way to get one back: hold, like the ceiling, so the run stops.
+                self._held = True
+                logger.critical("comfyui_relaunch_failed", reason=reason, exc_info=True)
+                return False
             self._restart_times.append(self._clock())
             self._restarts_total += 1
             self._bad_streak = 0

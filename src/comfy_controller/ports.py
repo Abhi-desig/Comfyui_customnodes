@@ -68,7 +68,7 @@ class SupervisorPort(Protocol):
 
     async def assess(self) -> HealthVerdict: ...
     async def restart(self, reason: str) -> bool:
-        """Returns False when the restart-intensity ceiling is hit (hold + alert)."""
+        """Returns False when the restart-intensity ceiling is hit or the relaunch fails (hold + alert)."""
         ...
 
 
