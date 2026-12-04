@@ -245,6 +245,45 @@ async def test_200_with_node_errors_deletes_the_queued_prompt_and_raises():
         await fc.stop()
 
 
+# ------------------------------------------------------------ lost replies
+
+
+async def test_lost_reply_does_not_queue_the_prompt_twice(fake_comfy, comfy: ComfyHTTP):
+    """M2: ComfyUI queued the job, then the reply was lost. Retrying the POST
+    blind queued it a second time; now the client's own prompt_id is looked up."""
+    fc, _ = fake_comfy
+    fc.state.queue_then_drop_response = True
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="once")
+    assert fc.state.submitted_count == 1
+    assert (await comfy.await_outcome(prompt_id, timeout=5)).succeeded  # the id of the job that ran
+
+
+async def test_lost_request_is_resubmitted_once_with_the_same_id():
+    """M2: the connection dropped before ComfyUI queued anything -- the
+    lookup finds nothing, so the same prompt is sent once more, same id."""
+    fc = FakeComfy()
+    original = fc._post_prompt
+    seen: list[str] = []
+
+    async def drop_first_request(request: web.Request) -> web.Response:
+        seen.append((await request.json())["prompt_id"])
+        if len(seen) == 1:
+            assert request.transport is not None
+            request.transport.close()
+            raise web.HTTPInternalServerError()
+        return await original(request)
+
+    fc._post_prompt = drop_first_request  # type: ignore[method-assign]
+    comfy = ComfyHTTP(await fc.start())
+    try:
+        prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="again")
+        assert seen == [prompt_id, prompt_id]
+        assert fc.state.submitted_count == 1
+    finally:
+        await comfy.close()
+        await fc.stop()
+
+
 # ------------------------------------------------------------------- queue ids
 
 

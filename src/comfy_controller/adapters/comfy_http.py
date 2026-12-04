@@ -318,7 +318,8 @@ class ComfyHTTP:
                 return await resp.json()
             return None
 
-    @stamina.retry(on=_is_transient_http_error, attempts=4, wait_initial=0.2, wait_max=2.0, timeout=10)
+    # Only a request that never left is safe to send again blind; see submit() for the rest.
+    @stamina.retry(on=aiohttp.ClientConnectorError, attempts=4, wait_initial=0.2, wait_max=2.0, timeout=10)
     async def _post_prompt(self, payload: dict[str, Any]) -> dict[str, Any]:
         session = await self._ensure_session()
         async with session.post(
@@ -340,9 +341,19 @@ class ComfyHTTP:
         self._ensure_reader_started()
         await self._wait_connected()  # avoid racing our own execution_start
 
-        payload = {"client_id": self.client_id, "prompt": patched, "front": front}
-        data = await self._post_prompt(payload)
-        prompt_id = str(data["prompt_id"])
+        # Our own id, so a lost reply can be looked up instead of queued twice.
+        prompt_id = str(uuid.uuid4())
+        payload = {"client_id": self.client_id, "prompt": patched, "front": front, "prompt_id": prompt_id}
+        try:
+            data = await self._post_prompt(payload)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            # The reply was lost, maybe not the request. shortcut: a POST still being
+            # handled server-side reads as unknown and is sent again; fine while
+            # /prompt answers in well under the 10 s timeout.
+            if prompt_id in await self.queue_ids() or await self.history(prompt_id) is not None:
+                data = {"prompt_id": prompt_id}
+            else:
+                data = await self._post_prompt(payload)  # once, same id
         node_errors = data.get("node_errors") or {}
         if node_errors:
             # Queued with some outputs dropped: take it back out, it is not the job we asked for.
