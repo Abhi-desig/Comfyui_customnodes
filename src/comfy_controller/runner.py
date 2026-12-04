@@ -380,6 +380,9 @@ class BatchRunner:
         run stopped early (budget, restart limit, stop request)."""
         # Reset first, so a stop request during load/reconcile below still counts.
         self._stop_event.clear()
+        start = getattr(self.supervisor, "start", None)
+        if start is not None:
+            await start()  # launch our ComfyUI (if we own it) and wait until it answers
         if assets:
             await self.store.load_batch(assets)
 

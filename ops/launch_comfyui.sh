@@ -10,12 +10,13 @@
 # guard node, and (re)launches ComfyUI. It does not blow away a dirty
 # checkout or duplicate the custom_nodes symlink.
 #
-# Intended callers:
-#   - deploy/comfyui.service (systemd, standalone mode -- see that file's
-#     header comment for when this is and isn't the right way to run it)
-#   - HealthSupervisor's `launch_argv` (src/comfy_controller/supervisor.py),
-#     configured by config.py, so that EVERY restart the supervisor performs
-#     -- not just the very first boot -- re-verifies the guard patch took.
+# Its one caller is HealthSupervisor's `launch_argv`
+# (src/comfy_controller/supervisor.py), configured by config.py: the
+# controller starts ComfyUI at the beginning of a run and on EVERY restart,
+# so each launch -- not just the first -- re-verifies the guard patch took.
+# Nothing else may start ComfyUI (no separate service): a restart would
+# then launch a second copy on the same port. Running it by hand is fine
+# for debugging, with the controller stopped.
 #     This script is written to be idempotent and side-effect-safe for
 #     exactly that reason: the supervisor may invoke it many times a night.
 #

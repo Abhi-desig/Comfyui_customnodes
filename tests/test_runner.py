@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -190,6 +191,28 @@ async def test_graph_rejected_by_comfyui_is_permanent_with_no_retry(tmp_path):
         assert rec.state is AssetState.PERMANENT_ERROR
         assert rec.attempt == 1
     finally:
+        await store.close()
+        await _teardown_comfy(fc, comfy)
+
+
+# ------------------------------------------------------ one owner of ComfyUI
+
+
+async def test_run_launches_comfyui_first_and_aclose_stops_it(tmp_path):
+    """X1: with launch_argv set, the controller starts ComfyUI itself before
+    any work, so a restart can never leave a second, unowned copy running."""
+    fc, comfy = await _make_comfy_pair()
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    sup = runner.supervisor
+    sup.launch_argv = [sys.executable, "-c", "import time; time.sleep(60)"]
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path))]), timeout=20.0)
+        proc = sup._proc
+        assert proc is not None and proc.returncode is None  # launched by run(), still ours
+        await sup.aclose()
+        assert proc.returncode is not None
+    finally:
+        await sup.aclose()
         await store.close()
         await _teardown_comfy(fc, comfy)
 

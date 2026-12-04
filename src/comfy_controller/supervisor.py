@@ -46,6 +46,9 @@ _CANARY_GRAPH: dict[str, Any] = {
     "2": {"class_type": "PreviewImage", "inputs": {"images": ["1", 0]}},
 }
 
+# A fresh box clones ComfyUI, then waits up to 90 s for the guard node: allow for both.
+_LAUNCH_READY_TIMEOUT_S = 600.0
+
 # WS event types that count as "the worker is alive and doing something".
 _PROGRESS_EVENTS = frozenset({"progress", "executing", "executed", "execution_success"})
 
@@ -90,9 +93,6 @@ class HealthSupervisor:
         intensity_max_restarts: int = 3,
         intensity_window: float = 600.0,
         launch_argv: Sequence[str] | None = None,
-        cache_none: bool = True,
-        disable_dynamic_vram: bool = True,
-        extra_launch_args: Sequence[str] = (),
         marker_dir: str | Path = ".comfy_supervisor",
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -111,10 +111,8 @@ class HealthSupervisor:
         self.intensity_max_restarts = intensity_max_restarts
         self.intensity_window = intensity_window
 
+        # ops/launch_comfyui.sh already passes --cache-none and --disable-dynamic-vram.
         self.launch_argv = list(launch_argv) if launch_argv is not None else None
-        self.cache_none = cache_none
-        self.disable_dynamic_vram = disable_dynamic_vram
-        self.extra_launch_args = tuple(extra_launch_args)
         self.marker_dir = Path(marker_dir)
 
         self._clock = clock
@@ -143,6 +141,15 @@ class HealthSupervisor:
         """Every restart this run. Only ever goes up, so a caller comparing two
         readings never misses one (the windowed list can stay the same size)."""
         return self._restarts_total
+
+    async def start(self) -> None:
+        """Launch ComfyUI (when `launch_argv` is set) and wait until it answers.
+
+        The controller is the one owner of the ComfyUI process: it starts it
+        here, restarts it, and stops it in `aclose()`. Nothing else may start
+        one, or a restart would launch a second copy on the same port.
+        """
+        await self._launch_new_process()
 
     async def aclose(self) -> None:
         """Stop the event pump and shut down the ComfyUI process we spawned.
@@ -327,14 +334,11 @@ class HealthSupervisor:
             # Dry-run / test mode: no real ComfyUI to spawn.
             self._proc = None
             return
-        argv = self._build_launch_argv()
-        self._proc = await asyncio.create_subprocess_exec(*argv)
-
-    def _build_launch_argv(self) -> list[str]:
-        argv = list(self.launch_argv or [])
-        if self.cache_none:
-            argv.append("--cache-none")
-        if self.disable_dynamic_vram:
-            argv.append("--disable-dynamic-vram")
-        argv.extend(self.extra_launch_args)
-        return argv
+        self._proc = await asyncio.create_subprocess_exec(*self.launch_argv)
+        deadline = self._clock() + _LAUNCH_READY_TIMEOUT_S
+        while not await self._safe_is_responding():
+            if self._proc.returncode is not None:
+                raise RuntimeError(f"ComfyUI launcher exited with {self._proc.returncode} before answering")
+            if self._clock() >= deadline:
+                raise TimeoutError(f"ComfyUI did not answer within {_LAUNCH_READY_TIMEOUT_S:.0f}s of launch")
+            await self._sleep(1.0)
