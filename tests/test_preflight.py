@@ -372,6 +372,7 @@ async def test_check_end_to_end_warns_without_manifest():
 def test_check_heartbeat_dir_writes_nothing_and_fails_when_unwritable(tmp_path):
     hb = tmp_path / "missing" / ".comfy_supervisor" / "heartbeat"
     assert preflight.check_heartbeat_dir(str(hb)).status is preflight.Status.PASS
+    assert preflight.check_heartbeat_dir("").status is preflight.Status.WARN  # turned off: not a green line
     assert not (tmp_path / "missing").exists()  # nothing created
     locked = tmp_path / "locked"
     locked.mkdir(mode=0o555)

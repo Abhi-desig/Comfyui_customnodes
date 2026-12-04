@@ -267,6 +267,11 @@ def check_heartbeat_dir(heartbeat_file: str) -> PreflightResult:
     """Writes nothing: the old check wrote the real heartbeat file (M19). The
     controller must be able to create the file, or the dead-man's switch kills
     a healthy run about 15 minutes in."""
+    if not heartbeat_file:
+        return PreflightResult(
+            "heartbeat_dir", Status.WARN, "heartbeat writing is turned off (heartbeat_file is empty)",
+            "if the dead-man's switch is armed it will power the box off; set heartbeat_file.",
+        )
     d = Path(heartbeat_file).absolute().parent
     while not d.exists() and d != d.parent:
         d = d.parent
