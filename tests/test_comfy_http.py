@@ -304,6 +304,7 @@ async def test_comfyui_that_ignores_our_prompt_id_is_a_clear_error():
     try:
         with pytest.raises(RuntimeError, match="ignored our prompt_id"):
             await comfy.submit(SAMPLE_GRAPH, job_key="old-comfyui")
+        assert "server-made-id" in fc.state.interrupted  # the job it queued under its own id is stopped
     finally:
         await comfy.close()
         await fc.stop()

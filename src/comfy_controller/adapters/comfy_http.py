@@ -356,6 +356,9 @@ class ComfyHTTP:
                 data = await self._post_prompt(payload)  # once, same id
         if str(data.get("prompt_id")) != prompt_id:
             # Otherwise every job would later look lost: we would wait on an id it never used.
+            # It is already queued under ComfyUI's own id: stop it, or every retry runs it again.
+            with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+                await self.interrupt(str(data.get("prompt_id")))
             raise RuntimeError(
                 f"ComfyUI ignored our prompt_id (sent {prompt_id}, got {data.get('prompt_id')}) -- pin a newer ComfyUI"
             )
