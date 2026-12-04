@@ -356,9 +356,10 @@ class ComfyHTTP:
                 data = await self._post_prompt(payload)  # once, same id
         node_errors = data.get("node_errors") or {}
         if node_errors:
-            # Queued with some outputs dropped: take it back out, it is not the job we asked for.
+            # Queued with some outputs dropped, and often already running: stop it,
+            # it is not the job we asked for.
             with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
-                await self._post_json("/queue", {"delete": [prompt_id]})
+                await self.interrupt(prompt_id)
             raise ComfyValidationError(f"ComfyUI rejected part of the graph: {node_errors}")
 
         self._in_flight.add(prompt_id)

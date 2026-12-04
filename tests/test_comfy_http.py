@@ -220,14 +220,17 @@ async def test_http_400_rejection_raises_validation_error(fake_comfy, comfy: Com
     assert fc.state.submitted_count == 0
 
 
-async def test_200_with_node_errors_deletes_the_queued_prompt_and_raises():
+async def test_200_with_node_errors_stops_the_prompt_and_raises():
     """M1: a 200 can still carry node_errors -- the prompt was queued with
-    some outputs dropped. It must be taken back out of the queue."""
+    some outputs dropped. It must be interrupted (it is usually already
+    running) and taken back out of the queue."""
     fc = FakeComfy()
     original = fc._post_prompt
+    accepted: list[str] = []
 
     async def drops_an_output(request: web.Request) -> web.Response:
         body = json.loads((await original(request)).body)
+        accepted.append(body["prompt_id"])
         body["node_errors"] = {"9": {"errors": [{"type": "required_input_missing"}]}}
         return web.json_response(body)
 
@@ -239,7 +242,8 @@ async def test_200_with_node_errors_deletes_the_queued_prompt_and_raises():
         with pytest.raises(ComfyValidationError):
             await comfy.submit(SAMPLE_GRAPH, job_key="partial")
         assert fc.state.submitted_count == 1
-        assert fc._queue == []
+        assert fc.state.interrupted == accepted  # stopped if running
+        assert fc._queue == []  # and dropped if still queued
     finally:
         await comfy.close()
         await fc.stop()
