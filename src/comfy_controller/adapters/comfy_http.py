@@ -150,6 +150,44 @@ def strip_preview_header(frame: bytes) -> tuple[int, bytes]:
     return (frame_type, frame[4:])
 
 
+def outcome_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
+    """The one reading of a `/history/{prompt_id}` entry, for the adapter and
+    for startup reconciliation alike, so a failure keeps its real exception_type."""
+    status = entry.get("status") or {}
+    output_paths = _extract_output_paths(entry.get("outputs") or {})
+    if status.get("status_str") == "success":
+        return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=output_paths)
+    error = _error_from_history_messages(prompt_id, status.get("messages"))
+    return JobOutcome(prompt_id=prompt_id, succeeded=False, output_paths=output_paths, error=error)
+
+
+def _error_from_history_messages(prompt_id: str, messages: list[Any] | None) -> ExecutionError:
+    for msg in messages or []:
+        if isinstance(msg, (list, tuple)) and len(msg) == 2 and msg[0] == "execution_error":
+            data = msg[1] if isinstance(msg[1], dict) else {}
+            return ExecutionError(
+                prompt_id=prompt_id,
+                node_id=data.get("node_id"),
+                node_type=data.get("node_type"),
+                exception_message=data.get("exception_message", ""),
+                exception_type=data.get("exception_type", ""),
+                traceback=data.get("traceback", []) or [],
+            )
+    # No detailed message survived -- surface that the job failed rather
+    # than silently reporting success.
+    return ExecutionError(prompt_id=prompt_id, exception_message="execution failed; no detail in history")
+
+
+def _extract_output_paths(outputs: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for node_output in (outputs or {}).values():
+        for image in node_output.get("images", []) or []:
+            subfolder = image.get("subfolder") or ""
+            filename = image.get("filename", "")
+            paths.append(f"{subfolder}/{filename}" if subfolder else filename)
+    return paths
+
+
 class QueueEntry(NamedTuple):
     """ComfyUI's `/queue` returns arrays of *tuples*
     `(number, prompt_id, prompt, extra_data, outputs_to_execute)`, not dicts."""
@@ -346,7 +384,7 @@ class ComfyHTTP:
                 # reconnect has had a chance to reconcile it).
                 entry = await self.history(prompt_id)
                 if entry is not None:
-                    return self._outcome_from_history(prompt_id, entry)
+                    return outcome_from_history(prompt_id, entry)
                 raise
 
             result = self._results.pop(prompt_id, None)
@@ -447,7 +485,7 @@ class ComfyHTTP:
         for prompt_id in list(self._in_flight):
             entry = await self.history(prompt_id)
             if entry is not None:
-                await self._resolve(prompt_id, self._outcome_from_history(prompt_id, entry))
+                await self._resolve(prompt_id, outcome_from_history(prompt_id, entry))
 
     async def _dispatch_event(self, event: dict[str, Any]) -> None:
         for queue in list(self._subscribers):
@@ -471,7 +509,7 @@ class ComfyHTTP:
             await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False, error=error))
         elif etype == "execution_success":
             entry = await self.history(prompt_id)
-            paths = self._extract_output_paths((entry or {}).get("outputs", {}))
+            paths = _extract_output_paths((entry or {}).get("outputs", {}))
             await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=paths))
         elif etype == "execution_interrupted":
             await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False))
@@ -480,41 +518,3 @@ class ComfyHTTP:
         self._results[prompt_id] = outcome
         self._in_flight.discard(prompt_id)
         self._waiters.setdefault(prompt_id, asyncio.Event()).set()
-
-    # ------------------------------------------------------- history parsing
-
-    def _outcome_from_history(self, prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
-        status = entry.get("status") or {}
-        outputs = entry.get("outputs") or {}
-        output_paths = self._extract_output_paths(outputs)
-        if status.get("status_str") == "success":
-            return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=output_paths)
-        error = self._error_from_history_messages(prompt_id, status.get("messages"))
-        return JobOutcome(prompt_id=prompt_id, succeeded=False, output_paths=output_paths, error=error)
-
-    @staticmethod
-    def _error_from_history_messages(prompt_id: str, messages: list[Any] | None) -> ExecutionError:
-        for msg in messages or []:
-            if isinstance(msg, (list, tuple)) and len(msg) == 2 and msg[0] == "execution_error":
-                data = msg[1] if isinstance(msg[1], dict) else {}
-                return ExecutionError(
-                    prompt_id=prompt_id,
-                    node_id=data.get("node_id"),
-                    node_type=data.get("node_type"),
-                    exception_message=data.get("exception_message", ""),
-                    exception_type=data.get("exception_type", ""),
-                    traceback=data.get("traceback", []) or [],
-                )
-        # No detailed message survived (e.g. FakeComfy's minimal history) —
-        # surface that the job failed rather than silently reporting success.
-        return ExecutionError(prompt_id=prompt_id, exception_message="execution failed; no detail in history")
-
-    @staticmethod
-    def _extract_output_paths(outputs: dict[str, Any]) -> list[str]:
-        paths: list[str] = []
-        for node_output in (outputs or {}).values():
-            for image in node_output.get("images", []) or []:
-                subfolder = image.get("subfolder") or ""
-                filename = image.get("filename", "")
-                paths.append(f"{subfolder}/{filename}" if subfolder else filename)
-        return paths

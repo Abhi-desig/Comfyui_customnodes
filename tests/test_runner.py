@@ -24,6 +24,7 @@ from comfy_controller.models import (
     Asset,
     AssetKind,
     AssetState,
+    ErrorClass,
     ExecutionError,
     FixProposal,
     JobOutcome,
@@ -190,6 +191,32 @@ async def test_graph_rejected_by_comfyui_is_permanent_with_no_retry(tmp_path):
         rec = read_all_records(store)[0]
         assert rec.state is AssetState.PERMANENT_ERROR
         assert rec.attempt == 1
+    finally:
+        await store.close()
+        await _teardown_comfy(fc, comfy)
+
+
+# ------------------------------------------------- reconcile keeps the error
+
+
+async def test_reconciled_oom_keeps_its_exception_type(tmp_path):
+    """L-d: the runner's own history parser hard-coded the error, so an OOM
+    found at startup reconciliation was classified UNKNOWN, not TEMPORARY."""
+    wf = _workflow_json(tmp_path)
+    fc, comfy = await _make_comfy_pair(FakeComfyState(fault=Fault.OOM))
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db")
+    try:
+        await store.load_batch([Asset(id="a0", workflow=wf)])
+        rec = await store.claim_next(job_key_fn=runner._job_key_fn)
+        prompt_id = await comfy.submit(json.loads(Path(wf).read_text()), rec.job_key)
+        await comfy.await_outcome(prompt_id, timeout=5)  # it ran and OOMed; the controller then "crashed"
+        await store.record_submission("a0", prompt_id)
+
+        await runner._reconcile_startup()
+
+        error = read_all_records(store)[0].last_error
+        assert error.exception_type == "torch.cuda.OutOfMemoryError"
+        assert runner.classifier.classify(error) is ErrorClass.TEMPORARY
     finally:
         await store.close()
         await _teardown_comfy(fc, comfy)

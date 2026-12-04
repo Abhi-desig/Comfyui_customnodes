@@ -324,9 +324,10 @@ class FakeComfy:
                        "exception_type": err[0], "exception_message": err[1],
                        "traceback": [], "current_inputs": {}, "current_outputs": []}
             await self._send("execution_error", payload, cid)   # submitting client only
+            # Real ComfyUI keeps the error payload in the history entry's messages.
             self._history[pid] = {"prompt": [], "outputs": {},
                                   "status": {"status_str": "error", "completed": False,
-                                             "messages": []}}
+                                             "messages": [["execution_error", payload]]}}
             return
 
         if fault is Fault.NONE:

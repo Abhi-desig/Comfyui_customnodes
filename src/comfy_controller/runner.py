@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 import structlog
 
-from .adapters.comfy_http import ComfyValidationError, graph_hash, patch_graph
+from .adapters.comfy_http import ComfyValidationError, graph_hash, outcome_from_history, patch_graph
 from .adapters.frame_consistency import FrameConsistencyChecker
 from .core.policy import CircuitBreaker, ErrorClassifier, RetryPolicy, DEFAULT_CLASSIFIER
 from .core.sequence import QCCompare, RegenerateFrame, SequenceRepairPlanner
@@ -213,36 +213,11 @@ def read_all_records(store: object) -> list[AssetRecord]:
     return [row_to_record(r) for r in rows]
 
 
-def _outcome_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
-    """Minimal, adapter-agnostic reading of a `/history` entry -- the same
-    wire shape every `ComfyPort` implementation deals in. Deliberately not
-    imported from `ComfyHTTP` (that parsing is a private method there);
-    duplicating ~10 lines here is cheaper than reaching into another
-    adapter's internals for something this small."""
-    status = entry.get("status") or {}
-    outputs = entry.get("outputs") or {}
-    paths: list[str] = []
-    for node_output in outputs.values():
-        for image in node_output.get("images", []) or []:
-            subfolder = image.get("subfolder") or ""
-            filename = image.get("filename", "")
-            paths.append(f"{subfolder}/{filename}" if subfolder else filename)
-    if status.get("status_str") == "success":
-        return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=paths)
-    return JobOutcome(
-        prompt_id=prompt_id,
-        succeeded=False,
-        output_paths=paths,
-        error=ExecutionError(prompt_id=prompt_id, exception_message="execution failed (from history)"),
-    )
-
-
 def _apply_qc_fix(
     graph: dict[str, Any],
     fix: FixProposal,
     *,
     asset: Asset,
-    job_key: str,
     seed: int | None,
     rng: random.Random,
 ) -> tuple[dict[str, Any], int | None]:
@@ -252,11 +227,12 @@ def _apply_qc_fix(
     filename_prefix -- it has no notion of steps/strength/named prompt slots.
     Rather than extend a frozen file, the extra mutations are applied here,
     directly on the deep copy `patch_graph` already returns (so the cached
-    original graph is never touched either way).
+    original graph is never touched either way). `ComfyPort.submit` sets
+    filename_prefix from the job_key itself.
     """
     prompt_text = asset.inputs.get("prompt") if isinstance(asset.inputs, dict) else None
     new_seed = rng.getrandbits(32) if fix.action == "reseed" else seed
-    patched = patch_graph(graph, seed=new_seed, prompt_text=prompt_text, filename_prefix=job_key)
+    patched = patch_graph(graph, seed=new_seed, prompt_text=prompt_text)
 
     if fix.action in ("adjust_steps", "adjust_strength") and fix.delta is not None:
         node = next(
@@ -590,7 +566,7 @@ class BatchRunner:
                 return
 
             job_key = record.job_key if qc_round == 0 else f"{record.job_key}_qc{qc_round}"
-            patched, seed = _apply_qc_fix(graph, fix, asset=asset, job_key=job_key, seed=seed, rng=self._rng)
+            patched, seed = _apply_qc_fix(graph, fix, asset=asset, seed=seed, rng=self._rng)
 
             t0 = self._clock()
             try:
@@ -720,7 +696,7 @@ class BatchRunner:
         """Turn one ComfyUI-reported output path into a path on this machine.
 
         ComfyUI reports outputs as `subfolder/filename` RELATIVE TO ITS OWN
-        OUTPUT DIRECTORY (see `ComfyHTTP._extract_output_paths`). Handing that
+        OUTPUT DIRECTORY (see `comfy_http._extract_output_paths`). Handing that
         string straight to `Path()` resolves it against the *controller's* CWD
         instead, where nothing exists -- which made `prefilter.evaluate`'s
         `Image.open` raise `FileNotFoundError` for every asset, an error class
@@ -857,7 +833,7 @@ class BatchRunner:
             job_key = f"{record.job_key}_f{i}_{attempt_counts.get(i, 0)}"
             seed = (asset.seed or 0) + i
             fix = FixProposal(action="none")
-            patched, _ = _apply_qc_fix(graph, fix, asset=asset, job_key=job_key, seed=seed, rng=self._rng)
+            patched, _ = _apply_qc_fix(graph, fix, asset=asset, seed=seed, rng=self._rng)
             try:
                 prompt_id = await self.comfy.submit(patched, job_key)
             except ComfyValidationError as exc:
@@ -1108,7 +1084,7 @@ class BatchRunner:
         if rec.comfy_prompt_id:
             entry = await self._probe_history(rec.comfy_prompt_id)
             if entry is not None:
-                found = _outcome_from_history(rec.comfy_prompt_id, entry)
+                found = outcome_from_history(rec.comfy_prompt_id, entry)
 
         if found is None and rec.job_key and self.config.comfy_output_dir is not None:
             matches = self._reconcile_outputs_on_disk(rec.job_key, self.config.comfy_output_dir)
