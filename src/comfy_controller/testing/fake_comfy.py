@@ -219,6 +219,7 @@ class FakeComfy:
         self.state.submitted_count += 1
         if self.state.emit_before_response:
             await self._execute(job)
+            await asyncio.sleep(0.05)  # so the client really reads the events before the reply
         else:
             # A zombie still accepts jobs into the queue and returns 200. That is the bug.
             self._queue.append(job)

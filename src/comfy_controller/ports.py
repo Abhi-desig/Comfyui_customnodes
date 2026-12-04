@@ -40,7 +40,9 @@ class ComfyPort(Protocol):
         executed, execution_error, execution_success, execution_interrupted."""
         ...
 
-    async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome: ...
+    async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+        """Must also return an outcome that arrived before anyone started waiting."""
+        ...
 
     async def queue_depth(self) -> tuple[int, int]:
         """(running, pending). Note ComfyUI returns arrays of tuples, not dicts."""

@@ -32,6 +32,7 @@ from typing import Any
 
 import structlog
 
+from .adapters.comfy_http import ComfyValidationError
 from .models import HealthVerdict
 from .ports import ComfyPort
 
@@ -46,11 +47,7 @@ _CANARY_GRAPH: dict[str, Any] = {
 }
 
 # WS event types that count as "the worker is alive and doing something".
-_PROGRESS_EVENTS = frozenset({"progress", "executing"})
-# WS event types that resolve a canary (or an ordinary job) one way or another.
-_TERMINAL_EVENTS = frozenset(
-    {"executed", "execution_success", "execution_error", "execution_interrupted"}
-)
+_PROGRESS_EVENTS = frozenset({"progress", "executing", "executed", "execution_success"})
 
 
 def _nvidia_smi_gpu_util() -> float | None:
@@ -74,8 +71,8 @@ def _nvidia_smi_gpu_util() -> float | None:
 class HealthSupervisor:
     """Implements `SupervisorPort` against a single `ComfyPort` adapter.
 
-    Only depends on the `ComfyPort` protocol -- never on the concrete HTTP
-    adapter -- so it can be driven against `FakeComfy` or any other adapter.
+    Only depends on the `ComfyPort` protocol (plus the adapter's validation
+    error type) so it can be driven against `FakeComfy` or any other adapter.
     """
 
     def __init__(
@@ -125,8 +122,6 @@ class HealthSupervisor:
 
         self._last_progress_at = clock()
         self._pump_task: asyncio.Task[None] | None = None
-        self._prompt_waiters: dict[str, asyncio.Event] = {}
-        self._prompt_events: dict[str, list[str]] = {}
 
         self._bad_streak = 0
         self._restart_times: list[float] = []  # recent restarts only: drives backoff and the ceiling
@@ -200,11 +195,24 @@ class HealthSupervisor:
         return HealthVerdict.BUSY
 
     async def _canary_verdict(self) -> HealthVerdict:
-        reached = await self._run_canary()
-        if reached:
-            self._last_progress_at = self._clock()
-            return HealthVerdict.HEALTHY
-        return HealthVerdict.ZOMBIE
+        job_key = f"supervisor-canary-{uuid.uuid4().hex}"
+        try:
+            prompt_id = await self.comfy.submit(_CANARY_GRAPH, job_key, front=True)
+            # The adapter keeps every outcome, so one that lands before submit() returns is not lost.
+            await self.comfy.await_outcome(prompt_id, timeout=self.canary_timeout)
+        except ComfyValidationError:
+            # Our graph is wrong, not the worker: a restart cannot fix that, and HEALTHY
+            # would reset the stall clock. BUSY claims nothing and restarts nothing.
+            logger.critical("canary misconfigured", exc_info=True)
+            return HealthVerdict.BUSY
+        except asyncio.TimeoutError:
+            return HealthVerdict.ZOMBIE
+        except Exception:
+            logger.warning("canary_submit_failed", exc_info=True)
+            return HealthVerdict.ZOMBIE
+        # Any final outcome, success or a node error, means the worker took it off the queue.
+        self._last_progress_at = self._clock()
+        return HealthVerdict.HEALTHY
 
     # ----------------------------------------------------------------- tick()
 
@@ -223,28 +231,6 @@ class HealthSupervisor:
             self._bad_streak = 0
         return verdict
 
-    # ---------------------------------------------------------------- canary
-
-    async def _run_canary(self) -> bool:
-        job_key = f"supervisor-canary-{uuid.uuid4().hex}"
-        try:
-            prompt_id = await self.comfy.submit(_CANARY_GRAPH, job_key, front=True)
-        except Exception:
-            logger.warning("canary_submit_failed", exc_info=True)
-            return False
-
-        waiter = asyncio.Event()
-        self._prompt_waiters[prompt_id] = waiter
-        try:
-            await asyncio.wait_for(waiter.wait(), timeout=self.canary_timeout)
-        except asyncio.TimeoutError:
-            return False
-        finally:
-            self._prompt_waiters.pop(prompt_id, None)
-
-        events = self._prompt_events.pop(prompt_id, [])
-        return "executed" in events or "execution_success" in events
-
     # ------------------------------------------------------------- WS pump
 
     def _ensure_pump_started(self) -> None:
@@ -254,18 +240,8 @@ class HealthSupervisor:
     async def _pump_events(self) -> None:
         try:
             async for evt in self.comfy.events():
-                etype = evt.get("type")
-                data = evt.get("data", {}) or {}
-                if etype in _PROGRESS_EVENTS:
+                if evt.get("type") in _PROGRESS_EVENTS:
                     self._last_progress_at = self._clock()
-                if etype in _TERMINAL_EVENTS:
-                    if etype in ("executed", "execution_success"):
-                        self._last_progress_at = self._clock()
-                    pid = data.get("prompt_id")
-                    waiter = self._prompt_waiters.get(pid) if pid else None
-                    if waiter is not None:
-                        self._prompt_events.setdefault(pid, []).append(etype)
-                        waiter.set()
         except asyncio.CancelledError:
             raise
         except Exception:

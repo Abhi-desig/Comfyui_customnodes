@@ -13,6 +13,7 @@ import sys
 import time
 import types
 
+from comfy_controller import supervisor as supervisor_module
 from comfy_controller.adapters.comfy_http import ComfyHTTP
 from comfy_controller.models import HealthVerdict
 from comfy_controller.supervisor import HealthSupervisor
@@ -66,6 +67,33 @@ async def test_quiet_but_healthy_comfyui_passes_the_canary():
         await asyncio.sleep(0.1)
         assert await sup.assess() is HealthVerdict.HEALTHY
         assert fc.state.submitted_count == 1  # the canary was accepted and ran
+    finally:
+        await _teardown(fc, client, sup)
+
+
+async def test_canary_whose_outcome_arrives_before_submit_returns_is_healthy():
+    """M5: the supervisor used to register its own waiter only after submit()
+    returned, so a canary that finished first looked like a zombie."""
+    fc, client = await _make_pair(FakeComfyState(emit_before_response=True))
+    sup = HealthSupervisor(client, stall_timeout=0.05, canary_timeout=1.0, gpu_util_fn=lambda: 1.0, launch_argv=None)
+    try:
+        await asyncio.sleep(0.1)
+        assert await sup.assess() is HealthVerdict.HEALTHY
+    finally:
+        await _teardown(fc, client, sup)
+
+
+async def test_rejected_canary_is_misconfigured_not_zombie(monkeypatch):
+    """M5: a canary graph ComfyUI refuses says nothing about the worker; a
+    restart would not fix it, so it must never count as a zombie."""
+    critical: list[str] = []
+    monkeypatch.setattr(supervisor_module.logger, "critical", lambda event, **_kw: critical.append(event))
+    fc, client = await _make_pair(FakeComfyState(reject_node_errors={"1": {"errors": []}}))
+    sup = HealthSupervisor(client, stall_timeout=0.05, canary_timeout=1.0, gpu_util_fn=lambda: 1.0, launch_argv=None)
+    try:
+        await asyncio.sleep(0.1)
+        assert await sup.assess() is HealthVerdict.BUSY
+        assert critical == ["canary misconfigured"]
     finally:
         await _teardown(fc, client, sup)
 
