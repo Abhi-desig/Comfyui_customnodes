@@ -14,6 +14,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import signal
 import sys
 import time
 from pathlib import Path
@@ -222,7 +223,12 @@ async def _aclose_quietly(obj: object, method: str) -> None:
         log.exception("shutdown_step_failed", component=type(obj).__name__, method=method)
 
 
-async def _run_batch(config_path: str, manifest_path: str | None) -> None:
+# Exit codes ops/on_controller_stop.sh reads. Only EXIT_FINISHED and
+# EXIT_HALTED may tear the box down; 143 is a stop/restart request (H2).
+EXIT_FINISHED, EXIT_HALTED, EXIT_SIGTERM = 0, 3, 143
+
+
+async def _run_batch(config_path: str, manifest_path: str | None) -> int:
     cfg = AppConfig.load(config_path)
     runner, store, comfy = build_runner(cfg)
     assets = (
@@ -230,8 +236,17 @@ async def _run_batch(config_path: str, manifest_path: str | None) -> None:
         if manifest_path
         else None
     )
+    # Without a handler a SIGTERM death reads as "success" to systemd, and
+    # the stop hook used to tear the box down on a plain `systemctl restart`.
+    terminated = asyncio.Event()
+
+    def _on_sigterm() -> None:
+        terminated.set()
+        runner.request_stop()
+
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _on_sigterm)
     try:
-        await runner.run(assets)
+        finished = await runner.run(assets)
     finally:
         # Order matters. The notifier flushes LAST-but-one because its
         # coalescer may still be holding the final alerts of the run, and
@@ -243,16 +258,13 @@ async def _run_batch(config_path: str, manifest_path: str | None) -> None:
         await _aclose_quietly(runner.supervisor, "aclose")
         await comfy.close()
         await store.close()
+    if terminated.is_set():
+        return EXIT_SIGTERM
+    return EXIT_FINISHED if finished else EXIT_HALTED
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    asyncio.run(_run_batch(args.config, args.manifest))
-    return 0
-
-
-def cmd_resume(args: argparse.Namespace) -> int:
-    asyncio.run(_run_batch(args.config, args.manifest))
-    return 0
+    return asyncio.run(_run_batch(args.config, args.manifest))
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -384,7 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume = sub.add_parser("resume", help="Resume an interrupted batch against its existing DB.")
     p_resume.add_argument("--config", required=True)
     p_resume.add_argument("manifest", nargs="?", default=None)
-    p_resume.set_defaults(func=cmd_resume)
+    p_resume.set_defaults(func=cmd_run)  # same code path: loading the manifest is idempotent
 
     p_status = sub.add_parser("status", help="Print current state counts.")
     p_status.add_argument("--config", required=True)

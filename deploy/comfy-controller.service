@@ -1,66 +1,49 @@
 # deploy/comfy-controller.service
 #
-# The OS supervises the controller; the controller supervises ComfyUI (see
-# comfyui.service's header comment for why that split -- HealthSupervisor
-# needs a direct process handle on ComfyUI for its canary/restart logic, so
-# in the recommended deployment mode systemd never touches ComfyUI directly,
-# only the controller that spawns it).
+# The OS supervises the controller; the controller starts and supervises
+# ComfyUI as its own child (HealthSupervisor needs the process handle for its
+# canary/restart logic).
 #
-# Restart=on-failure + RestartSec + the StartLimit* ceiling below exist so a
-# controller that is crashlooping (bad config, a bug, a poisoned manifest)
-# fails LOUD and STOPPED, rather than thrashing systemd restarts forever
-# while quietly burning GPU-hours on a box nobody is watching. Once
-# StartLimitBurst is hit within StartLimitIntervalSec, systemd stops trying
-# and the unit goes into `failed` -- that state is the signal a human needs
-# to see at 8am, not a wall of successful-looking restart log lines.
+# Restart=on-failure + the StartLimit* ceiling: a crashlooping controller
+# (bad config, a poisoned manifest) ends up `failed` and STOPPED, which is the
+# signal a human needs at 8am, instead of thrashing restarts all night.
+# RestartPreventExitStatus=2 stops a usage error from looping at all.
 #
-# ExecStart below is a placeholder: cli.py (src/comfy_controller/cli.py) is
-# being written concurrently by another agent and did not exist at the time
-# this unit was written. Confirm the actual entrypoint/subcommand
-# (`comfyctl <subcommand>`, per the `comfyctl` script defined in
-# pyproject.toml) once it lands, and update ExecStart accordingly.
+# Exit codes (src/comfy_controller/cli.py): 0 finished, 3 halted early (budget,
+# restart limit; already alerted), 143 stopped by SIGTERM. 3 and 143 count as
+# success so they are not "restarted"; ops/on_controller_stop.sh then tears the
+# box down only on 0 or 3. `+` runs that hook as root: shutdown and the
+# provider key (deadman.env) need it.
 #
-# ExecStopPost runs ops/on_controller_stop.sh, which -- only on a genuinely
-# clean stop (systemd's $SERVICE_RESULT=success, i.e. the batch actually
-# finished, not a crash Restart=on-failure will retry) -- flushes outputs
-# with a final `sync_outputs.sh --once` and then terminates the instance via
-# `ops/deadman.sh terminate` (provider API first, local shutdown +
-# escalation as guaranteed fallback). This closes the "batch finished at
-# 03:00, box billed idle until 09:00" gap the audit found; see that script's
-# own header comment for exactly why it only acts on a clean stop. No
-# leading `-`: a genuine termination failure here is meant to mark this unit
-# `failed` so it's visible, not silent -- see ops/on_controller_stop.sh.
-#
-# Heartbeat contract (layer 2 of the dead-man's switch, implemented by
-# BatchRunner._maybe_touch_heartbeat in src/comfy_controller/runner.py --
-# see ops/deadman.sh's own comment and docs/runbook.md's "Heartbeat
-# contract" section for the precise spec): ExecStart here touches
-# DEADMAN_HEARTBEAT_FILE / COMFYCTL_HEARTBEAT_FILE (default
-# /opt/comfy-controller/.comfy_supervisor/heartbeat) from its own worker
-# loop, at least once per RunnerConfig.heartbeat_interval_s (default 30s),
-# comfortably more often than DEADMAN_HEARTBEAT_STALE_MIN (default 20min).
-# Before the controller's first write, layer 2 tolerates a missing file for
-# DEADMAN_STARTUP_GRACE_MIN (default 15min) -- see docs/runbook.md.
+# Heartbeat (layer 2 of the dead-man's switch): the controller touches
+# COMFYCTL_HEARTBEAT_FILE (default /opt/comfy-controller/.comfy_supervisor/
+# heartbeat) at least every 30 s. Starting this unit also arms layer 2
+# (Wants=comfy-deadman.timer), so the switch is never armed before the
+# controller exists (L-k).
 
 [Unit]
 Description=Comfy overnight batch controller (HealthSupervisor + runner)
 After=network-online.target
-Wants=network-online.target
+Wants=network-online.target comfy-deadman.timer
 StartLimitIntervalSec=600
 StartLimitBurst=5
 
 [Service]
 Type=simple
-# TODO(operator): set these to match your deployment layout.
 User=comfy
 WorkingDirectory=/opt/comfy-controller
-EnvironmentFile=-/etc/comfy-controller/controller.env
-# TODO(operator): confirm the real subcommand once cli.py exists.
-ExecStart=/opt/comfy-controller/.venv/bin/comfyctl run
-ExecStopPost=/opt/comfy-controller/ops/on_controller_stop.sh
+EnvironmentFile=/etc/comfy-controller/comfy.env
+# Created owned by comfy every start, so nothing run as root can leave them root-owned (H3, M19).
+LogsDirectory=comfy-controller
+ExecStartPre=+/usr/bin/install -d -o comfy -g comfy /opt/comfy-controller/.comfy_supervisor
+ExecStart=/opt/comfy-controller/.venv/bin/comfyctl run --config /etc/comfy-controller/controller.yaml /etc/comfy-controller/manifest.yaml
+ExecStopPost=+/opt/comfy-controller/ops/on_controller_stop.sh
 Restart=on-failure
 RestartSec=10
-TimeoutStopSec=60
+RestartPreventExitStatus=2
+SuccessExitStatus=3 143
+# Room for the final sync in the stop hook (it waits for a running pass).
+TimeoutStopSec=15min
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+# /etc/comfy-controller/controller.yaml -- what `comfyctl run --config` reads.
+# Secrets never go here: they come from /etc/comfy-controller/comfy.env.
+# Paths set in comfy.env (COMFYCTL_DB_PATH, COMFYCTL_COMFY_OUTPUT_DIR,
+# COMFYCTL_HEARTBEAT_FILE) override the same keys below.
+
+comfy_base_url: http://127.0.0.1:8188
+db_path: /opt/comfy-controller/comfy_controller.db
+comfy_output_dir: /opt/comfy-controller/output
+heartbeat_file: /opt/comfy-controller/.comfy_supervisor/heartbeat
+workflow_dir: /opt/comfy-controller/workflows
+rubric_path: /opt/comfy-controller/config/rubric.yaml
+
+judge_backend: claude
+notifier: console          # slack: also set SLACK_BOT_TOKEN or SLACK_WEBHOOK_URL in comfy.env
+concurrency: 4
+
+budget:
+  max_wall_clock_s: 36000  # 10 h, under the dead-man's switch's 11 h ceiling
+  max_judge_usd: 100
+
+supervisor:
+  # The controller starts ComfyUI itself through the pinned launch script.
+  launch_argv: [/opt/comfy-controller/ops/launch_comfyui.sh]

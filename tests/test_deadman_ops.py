@@ -73,7 +73,7 @@ def test_missing_heartbeat_within_grace_period_does_not_terminate(tmp_path):
     proc = _run_check_heartbeat(
         tmp_path,
         extra_env={
-            "DEADMAN_HEARTBEAT_FILE": str(heartbeat_file),
+            "COMFYCTL_HEARTBEAT_FILE": str(heartbeat_file),
             "DEADMAN_BOOT_MARKER_FILE": str(boot_marker),
             "DEADMAN_STARTUP_GRACE_MIN": "15",
         },
@@ -96,7 +96,7 @@ def test_missing_heartbeat_past_grace_period_terminates(tmp_path):
     proc = _run_check_heartbeat(
         tmp_path,
         extra_env={
-            "DEADMAN_HEARTBEAT_FILE": str(heartbeat_file),
+            "COMFYCTL_HEARTBEAT_FILE": str(heartbeat_file),
             "DEADMAN_BOOT_MARKER_FILE": str(boot_marker),
             "DEADMAN_STARTUP_GRACE_MIN": "1",  # 60s -- well under the 120s elapsed above
         },
@@ -106,6 +106,22 @@ def test_missing_heartbeat_past_grace_period_terminates(tmp_path):
     assert _shutdown_was_called(proc)
     assert "past" in proc.stderr and "startup grace" in proc.stderr
     assert "CRITICAL: terminating instance" in proc.stderr
+
+
+@pytest.mark.parametrize("bad", ["20m", "twenty", ""])
+def test_bad_minutes_setting_falls_back_to_default_instead_of_killing(tmp_path, bad):
+    """L-f: "20m" used to break the arithmetic (no terminate ever); "twenty"
+    evaluated to 0, so every check killed a healthy box."""
+    heartbeat_file = tmp_path / "hb" / "heartbeat"
+    heartbeat_file.parent.mkdir(parents=True)
+    heartbeat_file.write_text("{}")  # fresh
+    proc = _run_check_heartbeat(
+        tmp_path, extra_env={"COMFYCTL_HEARTBEAT_FILE": str(heartbeat_file), "DEADMAN_HEARTBEAT_STALE_MIN": bad},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not _shutdown_was_called(proc)
+    assert "heartbeat OK" in proc.stderr
+    assert ("not a whole number" in proc.stderr) is bool(bad)  # empty just means "use the default"
 
 
 # ------------------------------------------------------------ ordinary cases
@@ -118,7 +134,7 @@ def test_fresh_heartbeat_is_healthy_and_never_terminates(tmp_path):
     proc = _run_check_heartbeat(
         tmp_path,
         extra_env={
-            "DEADMAN_HEARTBEAT_FILE": str(heartbeat_file),
+            "COMFYCTL_HEARTBEAT_FILE": str(heartbeat_file),
             "DEADMAN_HEARTBEAT_STALE_MIN": "20",
         },
     )
@@ -140,7 +156,7 @@ def test_stale_heartbeat_terminates_regardless_of_startup_grace(tmp_path):
     proc = _run_check_heartbeat(
         tmp_path,
         extra_env={
-            "DEADMAN_HEARTBEAT_FILE": str(heartbeat_file),
+            "COMFYCTL_HEARTBEAT_FILE": str(heartbeat_file),
             "DEADMAN_HEARTBEAT_STALE_MIN": "20",  # stale after 20min; this one is 60min old
         },
     )
@@ -163,7 +179,7 @@ def test_status_subcommand_runs_without_provider_configured(tmp_path, bad_state)
 
     env = dict(os.environ)
     env["DEADMAN_LOG_FILE"] = str(tmp_path / "deadman.log")
-    env["DEADMAN_HEARTBEAT_FILE"] = str(heartbeat_file)
+    env["COMFYCTL_HEARTBEAT_FILE"] = str(heartbeat_file)
     env["DEADMAN_PROVIDER"] = "none"
 
     proc = subprocess.run(

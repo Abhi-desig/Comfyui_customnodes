@@ -1,0 +1,120 @@
+"""When does the box get torn down? ops/on_controller_stop.sh is the one place
+that decides (H2, M13), and ops/pod_entrypoint.sh arms the safety switch on a
+host with no systemd (H6). Both run as real subprocesses with `curl`,
+`shutdown` and (on macOS) `setsid` stubbed on PATH -- no real network call or
+shutdown ever happens."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from test_deadman_providers import _stub_bin_dir
+
+OPS = Path(__file__).resolve().parent.parent / "ops"
+
+
+def _env(tmp_path: Path) -> dict[str, str]:
+    bin_dir = _stub_bin_dir(tmp_path, shutdown_marker=tmp_path / "shutdown_called")
+    setsid = bin_dir / "setsid"
+    setsid.write_text('#!/bin/sh\nexec "$@"\n')
+    setsid.chmod(0o755)
+    env = dict(os.environ)
+    env.update({
+        "PATH": f"{bin_dir}:{env['PATH']}",
+        "COMFY_CONFIG_DIR": str(tmp_path / "etc"),  # no env files: everything comes from here
+        "COMFY_SERVICE_USER": "nobody-such-user",
+        "DEADMAN_PROVIDER": "runpod", "RUNPOD_API_KEY": "test-key", "RUNPOD_POD_ID": "pod-123",
+        "DEADMAN_LOG_FILE": str(tmp_path / "deadman.log"),
+        "COMFYCTL_HEARTBEAT_FILE": str(tmp_path / "hb"),
+        "CURL_STUB_LOG": str(tmp_path / "curl.log"),
+        "SYNC_DEST": str(tmp_path / "dest"), "SYNC_BACKEND": "rclone",
+        "SYNC_LOG_FILE": str(tmp_path / "sync.log"), "SYNC_LOCK_FILE": str(tmp_path / "sync.lock"),
+    })
+    return env
+
+
+def _terminate_calls(tmp_path: Path) -> list[list[str]]:
+    log = tmp_path / "curl.log"
+    calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    return [c for c in calls if "DELETE" in c and any("pod-123" in a for a in c)]
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "exit_status", "tears_down"),
+    [
+        ("exited", "0", True),     # batch finished
+        ("exited", "3", True),     # halted early, already alerted
+        ("exited", "143", False),  # SIGTERM handled: systemctl stop/restart
+        ("killed", "TERM", False), # SIGTERM with no handler: systemd still calls this "success"
+        ("exited", "1", False),    # crash: Restart=on-failure and the switch handle it
+    ],
+)
+def test_stop_hook_tears_down_only_on_finish_or_halt(tmp_path, exit_code, exit_status, tears_down):
+    env = _env(tmp_path) | {"SERVICE_RESULT": "success", "EXIT_CODE": exit_code, "EXIT_STATUS": exit_status}
+    subprocess.run([str(OPS / "on_controller_stop.sh")], env=env, capture_output=True, timeout=30)
+    assert bool(_terminate_calls(tmp_path)) is tears_down
+
+
+def _run_entrypoint(tmp_path: Path, *, controller_exit: int, controller_sleep: float, started_ago_s: int):
+    controller = tmp_path / "comfyctl"
+    controller.write_text(f"#!/bin/sh\nsleep {controller_sleep}\nexit {controller_exit}\n")
+    controller.chmod(0o755)
+    started = tmp_path / "pod_started_at"
+    started.write_text(str(int(time.time()) - started_ago_s))
+    env = _env(tmp_path) | {
+        "COMFYCTL_BIN": str(controller), "COMFYCTL_ARGS": "", "POD_STARTED_FILE": str(started),
+        "LOG_DIR": str(tmp_path / "logs"), "POD_RUN_START_SH": "0", "DEADMAN_HARD_CEILING_MIN": "660",
+    }
+    return subprocess.Popen(["bash", str(OPS / "pod_entrypoint.sh")], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _wait_for(pred, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.1)
+    return pred()
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=5)
+
+
+def test_pod_entrypoint_ceiling_counts_from_pod_start_and_calls_the_provider(tmp_path):
+    # The pod started 11 h minus 1 s ago: the ceiling must fire in about a
+    # second, through the provider API, while the controller is still running.
+    proc = _run_entrypoint(tmp_path, controller_exit=0, controller_sleep=60, started_ago_s=660 * 60 - 1)
+    try:
+        assert _wait_for(lambda: _terminate_calls(tmp_path), timeout=10)
+        assert "layer1 ceiling" in (tmp_path / "deadman.log").read_text()
+    finally:
+        _stop(proc)
+
+
+def test_pod_entrypoint_hands_the_exit_code_to_the_stop_hook(tmp_path):
+    proc = _run_entrypoint(tmp_path, controller_exit=0, controller_sleep=0, started_ago_s=0)
+    try:
+        assert _wait_for(lambda: _terminate_calls(tmp_path), timeout=15)  # finished -> torn down
+        assert "batch finished" in (tmp_path / "deadman.log").read_text()
+    finally:
+        _stop(proc)
+
+
+def test_pod_entrypoint_keeps_the_pod_after_a_stop_request(tmp_path):
+    proc = _run_entrypoint(tmp_path, controller_exit=143, controller_sleep=0, started_ago_s=0)
+    try:
+        time.sleep(2.0)
+        assert _terminate_calls(tmp_path) == []
+        assert proc.poll() is None  # still alive, so layer 2 can still act
+    finally:
+        _stop(proc)

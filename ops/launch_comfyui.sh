@@ -39,7 +39,7 @@ set -euo pipefail
 COMFYUI_COMMIT="${COMFYUI_COMMIT:?set COMFYUI_COMMIT to the pinned ComfyUI git SHA -- see README.md}"
 
 # --------------------------------------------------------------------------
-# Configuration (override via environment; see ops/env.example)
+# Configuration (override via environment; see ops/env/*.env.example)
 COMFYUI_REPO_URL="${COMFYUI_REPO_URL:-https://github.com/comfyanonymous/ComfyUI.git}"
 COMFYUI_DIR="${COMFYUI_DIR:-/opt/ComfyUI}"
 # 127.0.0.1, NOT 0.0.0.0: the controller (src/comfy_controller/config.py's
@@ -55,15 +55,9 @@ COMFYUI_ALLOW_NONLOOPBACK_HOST="${COMFYUI_ALLOW_NONLOOPBACK_HOST:-0}"
 COMFYUI_PORT="${COMFYUI_PORT:-8188}"
 COMFYUI_PYTHON="${COMFYUI_PYTHON:-}"                 # default resolved below
 COMFYUI_LOG_DIR="${COMFYUI_LOG_DIR:-/var/log/comfy-controller}"
-# THE authoritative output-path variable for this whole deployment -- see
-# ops/env.example's "shared: output path" section. ops/sync_outputs.sh's
-# SYNC_SRC defaults to this same value; do not override the two
-# independently or they will drift apart again (that drift -- this script's
-# side effectively defaulting to <COMFYUI_DIR>/output while sync_outputs.sh
-# defaulted to /opt/comfy-controller/output -- was exactly the output-path
-# mismatch this variable fixes). If the controller side (cli.py/config.py)
-# needs to agree too, set COMFYCTL_COMFY_OUTPUT_DIR to this same path.
-COMFY_OUTPUT_DIR="${COMFY_OUTPUT_DIR:-/opt/comfy-controller/output}"
+# COMFYCTL_COMFY_OUTPUT_DIR is the one output-path name: the controller and
+# ops/sync_outputs.sh read the same variable, so the three can't drift apart.
+COMFY_OUTPUT_DIR="${COMFYCTL_COMFY_OUTPUT_DIR:-/opt/comfy-controller/output}"
 GUARD_NODE_TIMEOUT_S="${GUARD_NODE_TIMEOUT_S:-90}"
 GUARD_NODE_NAME="comfyui_guard_node"
 

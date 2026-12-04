@@ -22,7 +22,7 @@ from comfy_controller.config import AppConfig, ConfigError
 from comfy_controller.manifest import ManifestError, load_manifest
 from comfy_controller.models import Asset, AssetState, CheckResult, QCVerdict
 from comfy_controller.runner import read_all_records
-from comfy_controller.testing.fake_comfy import FakeComfy, FakeComfyState
+from comfy_controller.testing.fake_comfy import FakeComfy, FakeComfyState, Fault
 
 
 # ---------------------------------------------------------------------- config
@@ -361,7 +361,7 @@ def test_cli_argparse_requires_a_command():
 def test_cli_argparse_dispatches_each_subcommand():
     parser = build_parser()
     assert parser.parse_args(["run", "--config", "c.yaml", "m.yaml"]).func is cli_module.cmd_run
-    assert parser.parse_args(["resume", "--config", "c.yaml"]).func is cli_module.cmd_resume
+    assert parser.parse_args(["resume", "--config", "c.yaml"]).func is cli_module.cmd_run
     assert parser.parse_args(["status", "--config", "c.yaml"]).func is cli_module.cmd_status
     assert parser.parse_args(["approve", "--config", "c.yaml", "a0"]).func is cli_module.cmd_approve
     assert parser.parse_args(["report", "--config", "c.yaml"]).func is cli_module.cmd_report
@@ -378,7 +378,7 @@ def test_cli_bad_config_path_reports_error_not_traceback(tmp_path, capsys):
 
 async def test_cli_run_end_to_end_then_resume(tmp_path):
     """Exercises the CLI's own wiring (`cli._run_batch`, which `cmd_run` and
-    `cmd_resume` both call) against a real FakeComfy server. This calls the
+    `resume` both call) against a real FakeComfy server. This calls the
     async entry point directly rather than going through `main()`'s argv
     parsing: `main()` drives its own top-level `asyncio.run()`, which cannot
     be nested inside the event loop this test itself needs to keep FakeComfy's
@@ -402,7 +402,7 @@ async def test_cli_run_end_to_end_then_resume(tmp_path):
             },
         )
 
-        await cli_module._run_batch(str(cfg_path), str(manifest))
+        assert await cli_module._run_batch(str(cfg_path), str(manifest)) == cli_module.EXIT_FINISHED
 
         store = SQLiteStore(db_path)
         summary = await store.summary()
@@ -417,4 +417,32 @@ async def test_cli_run_end_to_end_then_resume(tmp_path):
         await store2.close()
         assert summary2.get(AssetState.SAVED) == 2
     finally:
+        await fc.stop()
+
+
+async def test_cli_run_exit_codes_tell_halted_and_sigterm_apart_from_finished(tmp_path):
+    """M13/H2: ops/on_controller_stop.sh tears the box down only on 0 (finished)
+    or 3 (halted after an alert). A budget stop must not look like a finished
+    batch, and a SIGTERM (systemctl stop/restart) must not look like either."""
+    import asyncio
+    import os
+    import signal
+
+    fc = FakeComfy(FakeComfyState())
+    base = await fc.start()
+    try:
+        wf = _workflow(tmp_path)
+        manifest = tmp_path / "m.yaml"
+        manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(wf)}]))
+        cfg = {"judge_backend": "fake", "comfy_base_url": base, "tick_interval_s": 3600.0}
+        halted_cfg = _write_yaml(tmp_path / "halt.yaml", {**cfg, "db_path": str(tmp_path / "h.db"),
+                                                          "budget": {"max_wall_clock_s": 0}})
+        assert await cli_module._run_batch(str(halted_cfg), str(manifest)) == cli_module.EXIT_HALTED
+
+        term_cfg = _write_yaml(tmp_path / "term.yaml", {**cfg, "db_path": str(tmp_path / "t.db")})
+        asyncio.get_running_loop().call_later(0.05, os.kill, os.getpid(), signal.SIGTERM)
+        fc.state.fault, fc.state.slow_seconds = Fault.SLOW, 1.0  # job still running when the signal lands
+        assert await cli_module._run_batch(str(term_cfg), str(manifest)) == cli_module.EXIT_SIGTERM
+    finally:
+        asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
         await fc.stop()

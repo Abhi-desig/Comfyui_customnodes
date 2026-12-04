@@ -94,8 +94,8 @@ class AppConfig(BaseModel):
     # header comment and docs/runbook.md's "Heartbeat contract". The default
     # here matches HealthSupervisor's own `marker_dir` default
     # (".comfy_supervisor") so a bare local/dev run needs no extra config --
-    # a real deployment overrides this to match `DEADMAN_HEARTBEAT_FILE` via
-    # `COMFYCTL_HEARTBEAT_FILE` (see ops/env.example). Set to an empty string
+    # a real deployment sets `COMFYCTL_HEARTBEAT_FILE`, the same variable
+    # ops/deadman.sh reads (see ops/env/comfy.env.example). Set to an empty string
     # to disable heartbeat writing entirely.
     heartbeat_file: str = ".comfy_supervisor/heartbeat"
     heartbeat_interval_s: float = 30.0

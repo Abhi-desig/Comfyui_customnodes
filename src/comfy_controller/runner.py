@@ -365,12 +365,19 @@ class BatchRunner:
         # the write) so the very first worker-loop iteration always writes
         # immediately rather than waiting a full `heartbeat_interval_s`.
         self._last_heartbeat_write_at = float("-inf")
+        self._last_worker_checkpoint_at = clock()
         self._heartbeat_iteration = 0
         self._heartbeat_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ run()
 
-    async def run(self, assets: list[Asset] | None = None) -> None:
+    def request_stop(self) -> None:
+        """SIGTERM: stop claiming, hand in-progress assets back, then return."""
+        self._stop_event.set()
+
+    async def run(self, assets: list[Asset] | None = None) -> bool:
+        """Returns True when every asset reached a final state, False when the
+        run stopped early (budget, restart limit, stop request)."""
         if assets:
             await self.store.load_batch(assets)
 
@@ -386,7 +393,7 @@ class BatchRunner:
         self._last_progress_at = self._start_time
         self._stall_alerted = False
         self._gpu_seconds = 0.0
-        self._stop_event = asyncio.Event()
+        self._stop_event.clear()
 
         await self._safe_notify(self.notifier.batch_started, self._total)
 
@@ -429,6 +436,7 @@ class BatchRunner:
         # timer exists for the *wedged-but-still-running* case; a clean exit
         # is handled deliberately, not left for that timer to eventually
         # notice.
+        return all(state.is_terminal for state, count in final_summary.items() if count)
 
     # -------------------------------------------------------------- workers
 
@@ -1208,6 +1216,13 @@ class BatchRunner:
                 log.exception("supervisor_tick_failed")
                 continue
 
+            # H7: while every worker waits on one long job (ComfyUI runs one at
+            # a time), no worker checkpoint fires. A healthy or busy ComfyUI
+            # means the run is alive, so keep the heartbeat fresh -- bounded by
+            # the last worker checkpoint, so a truly stuck run still goes stale.
+            if getattr(verdict, "value", verdict) in ("healthy", "busy"):
+                await self._maybe_touch_heartbeat(from_worker=False)
+
             current_restarts = getattr(self.supervisor, "restart_count", prior_restarts)
             if current_restarts > prior_restarts:
                 await self._safe_notify(
@@ -1236,7 +1251,7 @@ class BatchRunner:
 
     # ----------------------------------------------------------- heartbeat
 
-    async def _maybe_touch_heartbeat(self) -> None:
+    async def _maybe_touch_heartbeat(self, *, from_worker: bool = True) -> None:
         """Refresh `RunnerConfig.heartbeat_file`'s mtime, throttled to at most
         once per `heartbeat_interval_s`.
 
@@ -1267,6 +1282,13 @@ class BatchRunner:
         if path is None:
             return
         now = self._clock()
+        if from_worker:
+            self._last_worker_checkpoint_at = now
+        elif now - self._last_worker_checkpoint_at > self.config.await_outcome_timeout_s + 600:
+            # The supervisor only vouches for workers that are inside one job's
+            # timeout (plus slack); past that they are stuck, and the heartbeat
+            # must go stale so the dead-man's switch acts.
+            return
         async with self._heartbeat_lock:
             if now - self._last_heartbeat_write_at < self.config.heartbeat_interval_s:
                 return

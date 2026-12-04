@@ -413,6 +413,29 @@ async def test_claim_next_uses_deterministic_job_key_fn(tmp_path):
 # ---------------------------------------------------------------- heartbeat
 
 
+async def test_supervisor_keeps_heartbeat_fresh_during_one_long_job_but_not_forever(tmp_path):
+    """H7: every worker waits on one 25-minute job, so no worker checkpoint
+    fires, and a 20-minute stale limit used to kill this healthy run. The
+    supervisor now touches the heartbeat -- but only within one job timeout
+    (+10 min) of the last worker checkpoint, so a stuck run still goes stale."""
+    now = [0.0]
+    hb = tmp_path / "heartbeat"
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=None, notifier=None,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=hb, heartbeat_interval_s=0.0, await_outcome_timeout_s=1800.0),
+        clock=lambda: now[0],
+    )
+    await runner._maybe_touch_heartbeat()  # a worker claims the job at t=0
+    hb.unlink()
+    now[0] = 25 * 60.0
+    await runner._maybe_touch_heartbeat(from_worker=False)
+    assert hb.exists()  # 25 min into one healthy job: still vouched for
+    hb.unlink()
+    now[0] = 1800.0 + 600 + 1
+    await runner._maybe_touch_heartbeat(from_worker=False)
+    assert not hb.exists()  # past the job timeout: the worker is stuck, let it go stale
+
+
 async def test_heartbeat_written_during_run_and_frozen_after_it_stops(tmp_path):
     """`ops/deadman.sh`'s layer 2 reads this file's mtime and terminates the
     box once it goes stale. It must be touched while the batch is healthy,

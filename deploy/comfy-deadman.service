@@ -8,9 +8,10 @@
 
 [Unit]
 Description=Dead-man's switch layer 2: terminate the instance if the controller heartbeat is stale
-After=comfy-deadman-boot.service
 
 [Service]
 Type=oneshot
+# "-": a missing file must never stop the safety switch from running.
+EnvironmentFile=-/etc/comfy-controller/comfy.env
 EnvironmentFile=-/etc/comfy-controller/deadman.env
 ExecStart=/opt/comfy-controller/ops/deadman.sh check-heartbeat
