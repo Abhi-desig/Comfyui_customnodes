@@ -8,7 +8,7 @@ is a usable health signal on its own -- this module triangulates three
 independent signals instead:
 
   1. WS `progress`/`executing` traffic  -> the worker is doing real work.
-  2. GPU/CPU utilisation                -> disambiguates "silent because
+  2. GPU utilisation                    -> disambiguates "silent because
      legitimately busy" from "silent because dead".
   3. A `front=True` canary prompt       -> the only signal that can't lie:
      if a trivial prompt that jumps the queue never reaches `executed`,
@@ -82,15 +82,12 @@ class HealthSupervisor:
         canary_timeout: float = 30.0,
         hard_ceiling: float = 2700.0,
         gpu_idle_threshold: float = 10.0,
-        cpu_idle_threshold: float = 5.0,
         gpu_util_fn: Callable[[], float | None] | None = _nvidia_smi_gpu_util,
-        cpu_util_fn: Callable[[], float | None] | None = None,
         hysteresis_n: int = 2,
         backoff_base: float = 10.0,
         backoff_cap: float = 300.0,
-        intensity_max_restarts: int = 5,
+        intensity_max_restarts: int = 3,
         intensity_window: float = 600.0,
-        recycle_every_n_jobs: int = 40,
         launch_argv: Sequence[str] | None = None,
         cache_none: bool = True,
         disable_dynamic_vram: bool = True,
@@ -105,16 +102,13 @@ class HealthSupervisor:
         self.canary_timeout = canary_timeout
         self.hard_ceiling = hard_ceiling
         self.gpu_idle_threshold = gpu_idle_threshold
-        self.cpu_idle_threshold = cpu_idle_threshold
         self.gpu_util_fn = gpu_util_fn
-        self.cpu_util_fn = cpu_util_fn
 
         self.hysteresis_n = hysteresis_n
         self.backoff_base = backoff_base
         self.backoff_cap = backoff_cap
         self.intensity_max_restarts = intensity_max_restarts
         self.intensity_window = intensity_window
-        self.recycle_every_n_jobs = recycle_every_n_jobs
 
         self.launch_argv = list(launch_argv) if launch_argv is not None else None
         self.cache_none = cache_none
@@ -131,7 +125,8 @@ class HealthSupervisor:
         self._prompt_events: dict[str, list[str]] = {}
 
         self._bad_streak = 0
-        self._restart_times: list[float] = []
+        self._restart_times: list[float] = []  # recent restarts only: drives backoff and the ceiling
+        self._restarts_total = 0
         self._held = False
         self._restart_lock = asyncio.Lock()
         self._proc: asyncio.subprocess.Process | None = None
@@ -140,17 +135,15 @@ class HealthSupervisor:
 
     @property
     def held(self) -> bool:
-        """True once the intensity ceiling has been hit. Stays True until
-        `clear_hold()` -- a human decided the underlying problem is fixed."""
+        """True once the intensity ceiling has been hit. It is in memory only:
+        it lasts for this run, and a fresh controller process starts clear."""
         return self._held
 
     @property
     def restart_count(self) -> int:
-        return len(self._restart_times)
-
-    def clear_hold(self) -> None:
-        self._held = False
-        self._restart_times.clear()
+        """Every restart this run. Only ever goes up, so a caller comparing two
+        readings never misses one (the windowed list can stay the same size)."""
+        return self._restarts_total
 
     async def aclose(self) -> None:
         """Stop the event pump and shut down the ComfyUI process we spawned.
@@ -186,12 +179,13 @@ class HealthSupervisor:
             return HealthVerdict.HEALTHY
 
         gpu = await self._read_gpu_util()
-        cpu = self._read_cpu_util()
-        idle = self._looks_idle(gpu, cpu)
+        # No GPU reading at all: WS has already been silent past stall_timeout,
+        # so run the (harmless) canary rather than wait blindly to hard_ceiling.
+        idle = gpu is None or gpu < self.gpu_idle_threshold
 
         if idle:
-            # SUSPECT -> escalate immediately to the canary, the only signal
-            # that can't be fooled by a wedged-but-200-OK server.
+            # Escalate immediately to the canary, the only signal that can't be
+            # fooled by a wedged-but-200-OK server.
             return await self._canary_verdict()
 
         if silence >= self.hard_ceiling:
@@ -200,17 +194,6 @@ class HealthSupervisor:
             return await self._canary_verdict()
 
         return HealthVerdict.BUSY
-
-    def _looks_idle(self, gpu: float | None, cpu: float | None) -> bool:
-        if gpu is not None:
-            return gpu < self.gpu_idle_threshold
-        if cpu is not None:
-            return cpu < self.cpu_idle_threshold
-        # No signal at all: never restart a job making progress, but here we
-        # already know WS has been silent past stall_timeout, so treat
-        # "unknown load" as idle-enough to warrant the (harmless) canary
-        # check rather than waiting blindly up to hard_ceiling with no signal.
-        return True
 
     async def _canary_verdict(self) -> HealthVerdict:
         reached = await self._run_canary()
@@ -292,21 +275,13 @@ class HealthSupervisor:
         except Exception:
             return False
 
-    # ------------------------------------------------------------ GPU / CPU
+    # ------------------------------------------------------------------ GPU
 
     async def _read_gpu_util(self) -> float | None:
         if self.gpu_util_fn is None:
             return None
         try:
             return await asyncio.to_thread(self.gpu_util_fn)
-        except Exception:
-            return None
-
-    def _read_cpu_util(self) -> float | None:
-        if self.cpu_util_fn is None:
-            return None
-        try:
-            return self.cpu_util_fn()
         except Exception:
             return None
 
@@ -336,6 +311,7 @@ class HealthSupervisor:
 
             await self._do_restart(reason)
             self._restart_times.append(self._clock())
+            self._restarts_total += 1
             self._bad_streak = 0
             return True
 
@@ -382,14 +358,3 @@ class HealthSupervisor:
             argv.append("--disable-dynamic-vram")
         argv.extend(self.extra_launch_args)
         return argv
-
-    # ---------------------------------------------------------------- recycle
-
-    async def maybe_recycle(self, jobs_since_start: int) -> bool:
-        """Proactive restart every N jobs -- insurance against slow leaks
-        that no exception guard catches."""
-        if self.recycle_every_n_jobs <= 0:
-            return False
-        if jobs_since_start <= 0 or jobs_since_start % self.recycle_every_n_jobs != 0:
-            return False
-        return await self.restart(reason=f"proactive_recycle@{jobs_since_start}_jobs")

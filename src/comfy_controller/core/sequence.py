@@ -1,11 +1,10 @@
 """Pure planner for the sequence frame-repair procedure (design doc):
 
     1. Frame N fails QC.
-    2. Regenerate N using N-1 as reference.
+    2. Regenerate N.
     3. QC the new N against both N-1 and N+1.
     4. Matches both -> fixed.
-    5. Mismatch with N+1 -> regenerate from N onward, each frame referencing
-       the previous.
+    5. Mismatch with N+1 -> regenerate from N onward.
     6. Still failing after max retries (2 for sequences) -> park the WHOLE
        sequence for review.
 
@@ -13,11 +12,8 @@ No I/O: the planner only ever *proposes* steps. It never learns the outcome of
 a QC check itself — the caller executes the steps, observes real QC verdicts,
 updates `attempt_counts`/`failed_frames`, and asks the planner again for the
 next round. This keeps the planner a pure function of its inputs and testable
-without a fake ComfyUI at all.
-
-A crash mid-sequence is handled separately (`plan_after_crash`): frames in a
-sequence depend on their predecessor, so a crash can't be resumed frame-by-frame
-— the whole sequence reruns from frame 0.
+without a fake ComfyUI at all. A crash mid-sequence never reaches the planner:
+the runner reruns the whole sequence from frame 0.
 """
 
 from __future__ import annotations
@@ -35,11 +31,9 @@ Outcome = Literal["in_progress", "fixed", "parked"]
 
 @dataclass(frozen=True)
 class RegenerateFrame:
-    """Regenerate `frame_index`, referencing `reference_frame_index` (or no
-    reference at all when the failing frame is frame 0)."""
+    """Regenerate `frame_index`."""
 
     frame_index: int
-    reference_frame_index: int | None
 
 
 @dataclass(frozen=True)
@@ -99,8 +93,7 @@ class SequenceRepairPlanner:
         steps: list[RepairStep] = []
         ordered = sorted(failed_frames)
         for i in ordered:
-            reference = i - 1 if i > 0 else None
-            steps.append(RegenerateFrame(frame_index=i, reference_frame_index=reference))
+            steps.append(RegenerateFrame(frame_index=i))
 
             neighbors: list[int] = []
             if i > 0:
@@ -115,18 +108,3 @@ class SequenceRepairPlanner:
             steps.append(QCCompare(frame_index=i, against=tuple(neighbors)))
 
         return RepairPlan(tuple(steps), "in_progress")
-
-    def plan_after_crash(self, frame_count: int) -> RepairPlan:
-        """A crash mid-sequence: frames depend on their predecessor, so partial
-        progress can't be trusted. Regenerate everything from frame 0, each
-        frame referencing the previous newly-generated one. No QC steps here —
-        each frame goes through the normal QC pipeline once regenerated, and
-        any post-hoc QC failures re-enter `plan()` as usual.
-        """
-        if frame_count <= 0:
-            return RepairPlan((), "fixed")
-        steps: tuple[RepairStep, ...] = tuple(
-            RegenerateFrame(frame_index=i, reference_frame_index=(i - 1 if i > 0 else None))
-            for i in range(frame_count)
-        )
-        return RepairPlan(steps, "in_progress")

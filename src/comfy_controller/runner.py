@@ -3,7 +3,7 @@
 This is the one place that knows about every port at once (`ComfyPort`,
 `StorePort`, `JudgePort`, `SupervisorPort`, `NotifierPort`) plus the pure
 core logic (`ErrorClassifier`, `RetryPolicy`, `CircuitBreaker`,
-`GlobalBreaker`, `SequenceRepairPlanner`). Everything it depends on is
+`SequenceRepairPlanner`). Everything it depends on is
 frozen/Wave-1; this file only *orchestrates*.
 
 Concurrency model: N worker coroutines each loop `claim_next -> process`.
@@ -34,7 +34,7 @@ import structlog
 
 from .adapters.comfy_http import ComfyValidationError, graph_hash, patch_graph
 from .adapters.frame_consistency import FrameConsistencyChecker
-from .core.policy import CircuitBreaker, ErrorClassifier, GlobalBreaker, RetryPolicy, DEFAULT_CLASSIFIER
+from .core.policy import CircuitBreaker, ErrorClassifier, RetryPolicy, DEFAULT_CLASSIFIER
 from .core.sequence import QCCompare, RegenerateFrame, SequenceRepairPlanner
 from .models import (
     Asset,
@@ -311,7 +311,6 @@ class BatchRunner:
         notifier: NotifierPort,
         config: RunnerConfig | None = None,
         breaker: CircuitBreaker | None = None,
-        global_breaker: GlobalBreaker | None = None,
         retry_policy: RetryPolicy | None = None,
         classifier: ErrorClassifier | None = None,
         seq_planner: SequenceRepairPlanner | None = None,
@@ -329,7 +328,6 @@ class BatchRunner:
         self.config = config or RunnerConfig()
 
         self.breaker = breaker or CircuitBreaker(now=clock)
-        self.global_breaker = global_breaker or GlobalBreaker(now=clock)
         self.retry_policy = retry_policy or RetryPolicy()
         self.classifier = classifier or DEFAULT_CLASSIFIER
         self.seq_planner = seq_planner or SequenceRepairPlanner()
@@ -356,7 +354,6 @@ class BatchRunner:
         self._total = 0
         self._done_count = 0
         self._milestones_hit: set[float] = set()
-        self._jobs_since_start = 0
         self._gpu_seconds = 0.0
         self._start_time = 0.0
         self._last_progress_at = 0.0
@@ -388,7 +385,6 @@ class BatchRunner:
         self._start_time = self._clock()
         self._last_progress_at = self._start_time
         self._stall_alerted = False
-        self._jobs_since_start = 0
         self._gpu_seconds = 0.0
         self._stop_event = asyncio.Event()
 
@@ -450,13 +446,6 @@ class BatchRunner:
                 await self._safe_notify(self.notifier.alert, "Budget exceeded", reason)
                 self._stop_event.set()
                 return
-            if self.global_breaker.is_tripped():
-                await self._safe_notify(
-                    self.notifier.alert, "Batch stopped", self.global_breaker.reason or "global breaker tripped"
-                )
-                self._stop_event.set()
-                return
-
             record = await self.store.claim_next(job_key_fn=self._job_key_fn)
             if record is None:
                 summary = await self.store.summary()
@@ -493,9 +482,6 @@ class BatchRunner:
                         ),
                     )
                 await self._mark_progress_and_check_milestones()
-
-            async with self._stats_lock:
-                self._jobs_since_start += 1
 
     # --------------------------------------------------------------- job_key
 
@@ -1101,8 +1087,8 @@ class BatchRunner:
             return
 
         if asset.kind is AssetKind.SEQUENCE:
-            # Frames depend on their predecessor -- partial progress can't be
-            # trusted, so the whole sequence reruns from scratch.
+            # Which frames finished before the crash isn't recorded per frame,
+            # so the whole sequence reruns from scratch.
             await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0)
             return
 
@@ -1224,7 +1210,6 @@ class BatchRunner:
 
             current_restarts = getattr(self.supervisor, "restart_count", prior_restarts)
             if current_restarts > prior_restarts:
-                self.global_breaker.record_crash()
                 await self._safe_notify(
                     self.notifier.alert, "ComfyUI restarted",
                     f"verdict={getattr(verdict, 'value', verdict)} restart#{current_restarts}",
@@ -1240,7 +1225,6 @@ class BatchRunner:
                 return
 
             async with self._stats_lock:
-                jobs = self._jobs_since_start
                 stalled = (not self._stall_alerted) and (self._clock() - self._last_progress_at > self.config.stall_alert_s)
                 if stalled:
                     self._stall_alerted = True
@@ -1249,10 +1233,6 @@ class BatchRunner:
                     self.notifier.alert, "Batch appears stalled",
                     f"no asset has finished in over {self.config.stall_alert_s:.0f}s",
                 )
-
-            recycled = await self.supervisor.maybe_recycle(jobs)
-            if recycled:
-                await self._safe_notify(self.notifier.alert, "Proactive recycle", f"restarted after {jobs} jobs")
 
     # ----------------------------------------------------------- heartbeat
 

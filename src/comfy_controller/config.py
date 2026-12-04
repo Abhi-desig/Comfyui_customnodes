@@ -50,20 +50,16 @@ class SupervisorConfig(BaseModel):
     hysteresis_n: int = 2
     backoff_base: float = 10.0
     backoff_cap: float = 300.0
-    intensity_max_restarts: int = 5
+    # The one crash limit: this many ComfyUI restarts inside the window stops
+    # the run (the supervisor "holds").
+    intensity_max_restarts: int = 3
     intensity_window: float = 600.0
-    recycle_every_n_jobs: int = 40
     launch_argv: list[str] | None = None
 
 
 class BreakerConfig(BaseModel):
     failure_threshold: int = 5
     cooldown_s: float = 300.0
-
-
-class GlobalBreakerConfig(BaseModel):
-    crash_threshold: int = 3
-    crash_window_s: float = 600.0
 
 
 class AppConfig(BaseModel):
@@ -107,7 +103,6 @@ class AppConfig(BaseModel):
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     supervisor: SupervisorConfig = Field(default_factory=SupervisorConfig)
     breaker: BreakerConfig = Field(default_factory=BreakerConfig)
-    global_breaker: GlobalBreakerConfig = Field(default_factory=GlobalBreakerConfig)
 
     # Populated only in `load()`, only from the environment. Never set these
     # directly from a YAML mapping.
@@ -169,7 +164,7 @@ def _all_keys(node: Any, acc: set[str] | None = None) -> set[str]:
 def _apply_env_overrides(raw: dict[str, Any]) -> None:
     """Non-secret overrides only, e.g. `COMFYCTL_DB_PATH=/tmp/x.db`. Only
     top-level scalar fields are overridable this way -- nested config
-    (budget/supervisor/breaker/global_breaker) is YAML-only, which keeps this
+    (budget/supervisor/breaker) is YAML-only, which keeps this
     mechanism simple and keeps secrets from sneaking in through it too."""
     for key, value in os.environ.items():
         if not key.startswith(_ENV_PREFIX):

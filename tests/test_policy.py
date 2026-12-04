@@ -7,7 +7,6 @@ from comfy_controller.core.policy import (
     CircuitBreaker,
     DEFAULT_CLASSIFIER,
     ErrorClassifier,
-    GlobalBreaker,
     QC_MAX_RETRIES,
     RetryPolicy,
     _Rule,
@@ -293,47 +292,3 @@ def test_breaker_partition_isolation():
     assert b.allow("workflow-B")
     b.record_failure("workflow-B", ErrorClass.PERMANENT)
     assert b.state("workflow-B") is BreakerState.CLOSED  # only 1 failure so far
-
-
-# --------------------------------------------------------------------------- GlobalBreaker
-
-
-def test_global_breaker_trips_on_repeated_crashes_regardless_of_job():
-    clock = _Clock()
-    g = GlobalBreaker(now=clock, crash_threshold=3, crash_window_s=600)
-    g.record_crash()
-    g.record_crash()
-    assert not g.is_tripped()
-    g.record_crash()
-    assert g.is_tripped()
-    assert "repeated_crashes" in g.reason
-
-
-def test_global_breaker_crash_window_expires_old_crashes():
-    clock = _Clock()
-    g = GlobalBreaker(now=clock, crash_threshold=3, crash_window_s=60)
-    g.record_crash()
-    clock.advance(100)  # outside the window, ages out
-    g.record_crash()
-    g.record_crash()
-    assert not g.is_tripped()  # only 2 within the window
-
-
-def test_global_breaker_one_shot_conditions():
-    clock = _Clock()
-    g = GlobalBreaker(now=clock)
-    assert not g.is_tripped()
-    g.trip("disk_full")
-    assert g.is_tripped()
-    assert g.reason == "disk_full"
-
-
-def test_global_breaker_stays_tripped_until_explicit_reset():
-    clock = _Clock()
-    g = GlobalBreaker(now=clock)
-    g.trip("budget_ceiling")
-    clock.advance(10_000)
-    assert g.is_tripped()  # no automatic recovery
-    g.reset()
-    assert not g.is_tripped()
-    assert g.reason is None

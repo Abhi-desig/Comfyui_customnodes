@@ -68,9 +68,6 @@ class SupervisorPort(Protocol):
     async def restart(self, reason: str) -> bool:
         """Returns False when the restart-intensity ceiling is hit (hold + alert)."""
         ...
-    async def maybe_recycle(self, jobs_since_start: int) -> bool:
-        """Proactive recycle every N jobs, before rot sets in."""
-        ...
 
 
 @runtime_checkable

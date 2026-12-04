@@ -26,7 +26,7 @@ from .adapters.console_notifier import ConsoleNotifier
 from .adapters.slack_notifier import SlackNotifier
 from .adapters.sqlite_store import SQLiteStore
 from .config import AppConfig, ConfigError
-from .core.policy import CircuitBreaker, GlobalBreaker, RetryPolicy
+from .core.policy import CircuitBreaker, RetryPolicy
 from .core.sequence import SequenceRepairPlanner
 from .manifest import ManifestError, load_manifest
 from .models import AssetState
@@ -136,7 +136,6 @@ def build_runner(cfg: AppConfig) -> tuple[BatchRunner, SQLiteStore, ComfyHTTP]:
         backoff_cap=cfg.supervisor.backoff_cap,
         intensity_max_restarts=cfg.supervisor.intensity_max_restarts,
         intensity_window=cfg.supervisor.intensity_window,
-        recycle_every_n_jobs=cfg.supervisor.recycle_every_n_jobs,
         launch_argv=cfg.supervisor.launch_argv,
     )
     runner_config = RunnerConfig(
@@ -158,11 +157,6 @@ def build_runner(cfg: AppConfig) -> tuple[BatchRunner, SQLiteStore, ComfyHTTP]:
     breaker = CircuitBreaker(
         now=time.monotonic, failure_threshold=cfg.breaker.failure_threshold, cooldown_s=cfg.breaker.cooldown_s
     )
-    global_breaker = GlobalBreaker(
-        now=time.monotonic,
-        crash_threshold=cfg.global_breaker.crash_threshold,
-        crash_window_s=cfg.global_breaker.crash_window_s,
-    )
     def _judge_cost_usd() -> float:
         # ClaudeJudge exposes a `.cost` CostTracker; FakeJudge doesn't track
         # spend at all, so default to 0.0 (no judge-cost budget to enforce).
@@ -176,7 +170,6 @@ def build_runner(cfg: AppConfig) -> tuple[BatchRunner, SQLiteStore, ComfyHTTP]:
         notifier=notifier,
         config=runner_config,
         breaker=breaker,
-        global_breaker=global_breaker,
         retry_policy=RetryPolicy(),
         seq_planner=SequenceRepairPlanner(),
         frame_consistency=_build_frame_consistency(cfg),

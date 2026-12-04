@@ -46,7 +46,6 @@ async def test_zombie_is_detected_via_front_running_canary():
         stall_timeout=0.05,
         canary_timeout=0.3,
         gpu_util_fn=lambda: 1.0,  # idle -> escalate straight to canary, not BUSY
-        cpu_util_fn=lambda: 1.0,
         launch_argv=None,
     )
     try:
@@ -69,8 +68,7 @@ async def test_slow_job_stays_healthy_or_busy_and_is_never_restarted():
         stall_timeout=0.08,
         canary_timeout=0.2,
         hysteresis_n=1,
-        gpu_util_fn=lambda: 95.0,  # pegged: any silence reads as BUSY, never SUSPECT
-        cpu_util_fn=lambda: 95.0,
+        gpu_util_fn=lambda: 95.0,  # pegged: any silence reads as BUSY, never the canary
         launch_argv=None,
     )
     restart_calls: list[str] = []
@@ -102,7 +100,6 @@ async def test_hysteresis_requires_two_consecutive_bad_assessments():
         canary_timeout=0.2,
         hysteresis_n=2,
         gpu_util_fn=lambda: 1.0,
-        cpu_util_fn=lambda: 1.0,
         launch_argv=None,
     )
     try:
@@ -169,18 +166,21 @@ async def test_intensity_ceiling_holds_and_stops_restarting(tmp_path):
         await _teardown(fc, client, sup)
 
 
-async def test_maybe_recycle_fires_every_n_jobs(tmp_path):
+async def test_restart_count_never_goes_down(tmp_path):
+    """M6: the old count was the size of the 10-minute window, so a restart
+    could leave it unchanged and the runner missed it (no alert)."""
     async def fake_sleep(_d: float) -> None:
         return None
 
+    now = [0.0]
     fc, client = await _make_pair()
-    sup = HealthSupervisor(
-        client, launch_argv=None, sleep=fake_sleep, recycle_every_n_jobs=40, marker_dir=tmp_path
-    )
+    sup = HealthSupervisor(client, launch_argv=None, sleep=fake_sleep, clock=lambda: now[0],
+                           intensity_window=600.0, marker_dir=tmp_path)
     try:
-        assert await sup.maybe_recycle(39) is False
-        assert await sup.maybe_recycle(40) is True
-        assert sup.restart_count == 1
+        assert await sup.restart("a") is True
+        now[0] = 700.0  # the first restart has left the window
+        assert await sup.restart("b") is True
+        assert sup.restart_count == 2
     finally:
         await _teardown(fc, client, sup)
 

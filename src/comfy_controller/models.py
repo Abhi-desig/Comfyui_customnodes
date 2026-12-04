@@ -131,7 +131,6 @@ class JobOutcome(BaseModel):
 class HealthVerdict(str, enum.Enum):
     HEALTHY = "healthy"            # WS events arriving
     BUSY = "busy"                  # silent but GPU pegged
-    SUSPECT = "suspect"            # silent + GPU idle -> run canary
     ZOMBIE = "zombie"              # canary never completed
     DEAD = "dead"                  # HTTP probe failed
 
