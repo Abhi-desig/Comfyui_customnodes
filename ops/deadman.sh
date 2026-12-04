@@ -77,8 +77,14 @@ set -euo pipefail
 # than in every caller) keeps it out of the environment of anything the
 # callers start as the comfy user.
 DEADMAN_ENV_FILE="${COMFY_CONFIG_DIR:-/etc/comfy-controller}/deadman.env"
-# shellcheck source=/dev/null
-if [ -r "${DEADMAN_ENV_FILE}" ]; then set -a; . "${DEADMAN_ENV_FILE}"; set +a; fi
+# Strip Windows line endings (systemd tolerated them; bash runs a lone "\r" as
+# a command), and never let a bad line stop the switch itself.
+if [ -r "${DEADMAN_ENV_FILE}" ]; then
+    set -a
+    # eval, not `. <(...)`: sourcing a process substitution fails silently in bash 3.2.
+    eval "$(tr -d '\r' < "${DEADMAN_ENV_FILE}")" || echo "[deadman] WARNING: errors in ${DEADMAN_ENV_FILE}" >&2
+    set +a
+fi
 
 # --------------------------------------------------------------------------
 # Configuration (override via environment; see ops/env/*.env.example)

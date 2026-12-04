@@ -35,7 +35,7 @@ if [ -z "${DEADMAN_HARD_CEILING_MIN:-}" ] && [ -r "${CONFIG_DIR}/deadman.env" ];
     # A subshell parses it like deadman.sh does (quotes and all) without
     # bringing the provider key into this environment.
     # shellcheck source=/dev/null
-    DEADMAN_HARD_CEILING_MIN="$(set +u; . "${CONFIG_DIR}/deadman.env"; printf '%s' "${DEADMAN_HARD_CEILING_MIN:-}")"
+    DEADMAN_HARD_CEILING_MIN="$(set +u; eval "$(tr -d '\r' < "${CONFIG_DIR}/deadman.env")" || true; printf '%s' "${DEADMAN_HARD_CEILING_MIN:-}")"
 fi
 
 COMFYCTL_BIN="${COMFYCTL_BIN:-/opt/comfy-controller/.venv/bin/comfyctl}"

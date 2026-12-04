@@ -99,6 +99,19 @@ def test_final_sync_reports_a_failed_copy_and_still_snapshots_the_database(tmp_p
     assert len(calls) == 2 and "_state/" in calls[1]  # outputs, then the state snapshot anyway
 
 
+def test_deadman_env_with_windows_line_endings_still_terminates(tmp_path):
+    # A CRLF file used to stop deadman.sh at its first blank line (a lone "\r"
+    # runs as a command under set -e), so no layer could ever terminate.
+    env = _env(tmp_path) | {"EXIT_CODE": "exited", "EXIT_STATUS": "0"}
+    for key in ("RUNPOD_API_KEY", "DEADMAN_PROVIDER"):
+        del env[key]
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "deadman.env").write_bytes(
+        b"# from a Windows editor\r\n\r\nDEADMAN_PROVIDER=runpod\r\nRUNPOD_API_KEY=crlf-test-value\r\n")
+    subprocess.run([str(OPS / "deadman.sh"), "terminate", "test"], env=env, capture_output=True, timeout=30)
+    assert _terminate_calls(tmp_path)
+
+
 def _run_entrypoint(tmp_path: Path, *, controller_exit: int, controller_sleep: float, started_ago_s: int,
                     ceiling_min: str = "660"):
     controller = tmp_path / "comfyctl"
