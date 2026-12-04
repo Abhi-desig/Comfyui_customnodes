@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import subprocess
 import time
 import uuid
@@ -51,6 +53,17 @@ _LAUNCH_READY_TIMEOUT_S = 600.0
 
 # WS event types that count as "the worker is alive and doing something".
 _PROGRESS_EVENTS = frozenset({"progress", "executing", "executed", "execution_success"})
+
+
+def _signal_group(pgid: int, sig: int) -> bool:
+    """Send `sig` to a process group; False once nothing is left in it."""
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 def _nvidia_smi_gpu_util() -> float | None:
@@ -326,12 +339,18 @@ class HealthSupervisor:
     async def _terminate_current_process(self) -> None:
         if self._proc is None or self._proc.returncode is not None:
             return
-        self._proc.terminate()
-        try:
-            await asyncio.wait_for(self._proc.wait(), timeout=15)
-        except asyncio.TimeoutError:
-            self._proc.kill()
-            await self._proc.wait()
+        # The launcher leads its own process group (start_new_session), ComfyUI
+        # included: signal and wait for the whole group, or ComfyUI outlives the
+        # bash script and still holds the port.
+        pgid = self._proc.pid
+        _signal_group(pgid, signal.SIGTERM)
+        deadline = asyncio.get_running_loop().time() + 15
+        while self._proc.returncode is None or _signal_group(pgid, 0):
+            if asyncio.get_running_loop().time() >= deadline:
+                _signal_group(pgid, signal.SIGKILL)
+                break
+            await asyncio.sleep(0.1)
+        await self._proc.wait()
 
     async def _launch_new_process(self) -> None:
         # Deliberately NOT os.execv(): that replaces this process image and
@@ -342,7 +361,10 @@ class HealthSupervisor:
             # Dry-run / test mode: no real ComfyUI to spawn.
             self._proc = None
             return
-        self._proc = await asyncio.create_subprocess_exec(*self.launch_argv)
+        if await self._safe_is_responding():
+            # Something else owns that port; launching would give two copies.
+            raise RuntimeError("a ComfyUI is already running on this port; stop it, the controller must own it")
+        self._proc = await asyncio.create_subprocess_exec(*self.launch_argv, start_new_session=True)
         deadline = self._clock() + _LAUNCH_READY_TIMEOUT_S
         while not await self._safe_is_responding():
             if self._proc.returncode is not None:

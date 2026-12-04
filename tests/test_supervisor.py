@@ -13,6 +13,8 @@ import sys
 import time
 import types
 
+import pytest
+
 from comfy_controller import supervisor as supervisor_module
 from comfy_controller.adapters.comfy_http import ComfyHTTP
 from comfy_controller.models import HealthVerdict
@@ -238,6 +240,19 @@ async def test_failed_relaunch_holds_instead_of_raising(tmp_path):
     try:
         assert await sup.restart("x") is False
         assert sup.held is True
+    finally:
+        await _teardown(fc, client, sup)
+
+
+async def test_start_refuses_when_another_comfyui_already_answers(tmp_path):
+    """Review: readiness accepted any ComfyUI on the port, so a stray copy
+    looked like ours while our launch failed to bind behind it."""
+    fc, client = await _make_pair()  # FakeComfy is answering before any launch
+    sup = HealthSupervisor(client, launch_argv=[sys.executable, "-c", "pass"], marker_dir=tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="already running"):
+            await sup.start()
+        assert sup._proc is None  # nothing launched
     finally:
         await _teardown(fc, client, sup)
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -227,19 +228,30 @@ async def test_reconciled_oom_keeps_its_exception_type(tmp_path):
 # ------------------------------------------------------ one owner of ComfyUI
 
 
-async def test_run_launches_comfyui_first_and_aclose_stops_it(tmp_path):
+async def test_run_launches_comfyui_first_and_aclose_stops_its_whole_process_group(tmp_path):
     """X1: with launch_argv set, the controller starts ComfyUI itself before
-    any work, so a restart can never leave a second, unowned copy running."""
+    any work, and aclose() stops ComfyUI too, not just the bash launcher in
+    front of it (here `sleep` stands in for ComfyUI behind `sh`)."""
     fc, comfy = await _make_comfy_pair()
     runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
     sup = runner.supervisor
-    sup.launch_argv = [sys.executable, "-c", "import time; time.sleep(60)"]
+    real_is_responding = comfy.is_responding
+
+    async def answers_once_launched() -> bool:  # nothing on the port until we launch
+        return sup._proc is not None and await real_is_responding()
+
+    comfy.is_responding = answers_once_launched  # type: ignore[method-assign]
+    pidfile = tmp_path / "comfyui.pid"
+    sup.launch_argv = ["sh", "-c", f"sleep 60 & echo $! > '{pidfile}'; wait"]
     try:
         await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path))]), timeout=20.0)
         proc = sup._proc
         assert proc is not None and proc.returncode is None  # launched by run(), still ours
+        comfyui_pid = int(pidfile.read_text())
         await sup.aclose()
         assert proc.returncode is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(comfyui_pid, 0)
     finally:
         await sup.aclose()
         await store.close()

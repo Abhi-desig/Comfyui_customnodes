@@ -119,7 +119,7 @@ async def main() -> int:
         # Tightened so the demo shows in seconds what takes minutes in production.
         stall_timeout=4.0, canary_timeout=6.0, hysteresis_n=1,
         backoff_base=1.0, gpu_util_fn=lambda: 0.0,
-        launch_argv=["true"],  # a no-op "relaunch" -- the fault heals on a timer
+        launch_argv=None,  # dry-run restarts: FakeComfy is already up, and the fault heals on a timer
     )
 
     assets = [Asset(id=f"asset-{i:02d}", workflow=str(tmp / "wf.json"))
