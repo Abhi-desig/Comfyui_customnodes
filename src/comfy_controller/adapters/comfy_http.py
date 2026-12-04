@@ -39,6 +39,9 @@ class ComfyValidationError(RuntimeError):
     transient failure; retrying the same graph will not help."""
 
 
+# How often await_outcome checks that ComfyUI still knows the prompt.
+_LOST_CHECK_S = 60.0
+
 # ---------------------------------------------------------------- pure helpers
 
 
@@ -201,7 +204,7 @@ class QueueEntry(NamedTuple):
 
 def _parse_queue_entries(raw: list[Any]) -> list[QueueEntry]:
     """Defensive: skip anything that isn't shaped like the tuple we expect
-    rather than raising, since this feeds health/queue-depth reporting and a
+    rather than raising, since this feeds the lost-prompt check and a
     malformed entry shouldn't take the whole read down."""
     entries: list[QueueEntry] = []
     for item in raw:
@@ -375,17 +378,22 @@ class ComfyHTTP:
         # prompt as in flight. Leaking either means an unbounded dict for a
         # batch that runs for hours, plus a /history round-trip for that dead
         # prompt on every single websocket reconnect from here on.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         try:
-            try:
-                await asyncio.wait_for(waiter.wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                # One direct history check before giving up: covers an event
-                # that was missed entirely (dropped mid-gap, before any
-                # reconnect has had a chance to reconcile it).
-                entry = await self.history(prompt_id)
-                if entry is not None:
-                    return outcome_from_history(prompt_id, entry)
-                raise
+            while True:
+                try:
+                    slice_s = max(0.0, min(_LOST_CHECK_S, deadline - loop.time()))
+                    await asyncio.wait_for(waiter.wait(), timeout=slice_s)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                # A missed event, or a ComfyUI restart that emptied its queue: ask.
+                found = await self._finished_or_lost(prompt_id)
+                if found is not None:
+                    return found
+                if loop.time() >= deadline:
+                    raise asyncio.TimeoutError
 
             result = self._results.pop(prompt_id, None)
             if result is None:  # pragma: no cover - defensive; _resolve always sets one
@@ -395,11 +403,37 @@ class ComfyHTTP:
             self._waiters.pop(prompt_id, None)
             self._in_flight.discard(prompt_id)
 
-    async def queue_depth(self) -> tuple[int, int]:
+    async def queue_ids(self) -> set[str]:
+        """prompt_ids ComfyUI holds right now, running or pending."""
         data = await self._get_json("/queue")
-        running = _parse_queue_entries(data.get("queue_running", []))
-        pending = _parse_queue_entries(data.get("queue_pending", []))
-        return (len(running), len(pending))
+        entries = _parse_queue_entries(data.get("queue_running", [])) + _parse_queue_entries(
+            data.get("queue_pending", [])
+        )
+        return {e.prompt_id for e in entries}
+
+    async def _finished_or_lost(self, prompt_id: str) -> JobOutcome | None:
+        """The outcome from history; a PromptLost failure when ComfyUI knows
+        nothing of the prompt (its queue and history are in memory only, so a
+        restart forgets them); None while it is still queued or ComfyUI is down."""
+        try:
+            # Queue first: a prompt only moves queue -> history, so once it is
+            # not queued, history alone decides. The other order races.
+            if prompt_id in await self.queue_ids():
+                return None
+            entry = await self.history(prompt_id)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+        if entry is not None:
+            return outcome_from_history(prompt_id, entry)
+        return JobOutcome(
+            prompt_id=prompt_id,
+            succeeded=False,
+            error=ExecutionError(
+                prompt_id=prompt_id,
+                exception_type="PromptLost",
+                exception_message="ComfyUI no longer knows this prompt (restarted?)",
+            ),
+        )
 
     async def history(self, prompt_id: str) -> dict[str, Any] | None:
         data = await self._get_json(f"/history/{prompt_id}")
@@ -479,13 +513,13 @@ class ComfyHTTP:
 
     async def _reconcile_in_flight(self) -> None:
         # A history entry only exists once execution has actually finished
-        # (success or error) — FakeComfy even sets status.completed=False on
-        # an error entry, so presence in history (not that flag) is what
-        # means "terminal" here.
+        # (success or error), so presence in history (not status.completed)
+        # means "terminal". A reconnect is also when a restarted ComfyUI has
+        # forgotten our prompts: report those lost now, not after a timeout.
         for prompt_id in list(self._in_flight):
-            entry = await self.history(prompt_id)
-            if entry is not None:
-                await self._resolve(prompt_id, outcome_from_history(prompt_id, entry))
+            found = await self._finished_or_lost(prompt_id)
+            if found is not None:
+                await self._resolve(prompt_id, found)
 
     async def _dispatch_event(self, event: dict[str, Any]) -> None:
         for queue in list(self._subscribers):

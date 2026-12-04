@@ -11,6 +11,9 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from comfy_controller.adapters import comfy_http
+from comfy_controller.core.policy import DEFAULT_CLASSIFIER
+from comfy_controller.models import ErrorClass
 from comfy_controller.adapters.comfy_http import (
     ComfyHTTP,
     ComfyValidationError,
@@ -242,10 +245,10 @@ async def test_200_with_node_errors_deletes_the_queued_prompt_and_raises():
         await fc.stop()
 
 
-# ------------------------------------------------------------------- queue depth
+# ------------------------------------------------------------------- queue ids
 
 
-async def test_queue_depth_counts_running_and_pending_from_tuples(fake_comfy):
+async def test_queue_ids_reads_running_and_pending_from_tuples(fake_comfy):
     fc, base_url = fake_comfy
     fc.state.fault = Fault.SLOW
     fc.state.fault_after_n_jobs = 0
@@ -255,16 +258,42 @@ async def test_queue_depth_counts_running_and_pending_from_tuples(fake_comfy):
     try:
         running_id = await comfy.submit(SAMPLE_GRAPH, job_key="job-running")
         await asyncio.sleep(0.05)  # let FakeComfy pick it up as "running"
-        await comfy.submit(SAMPLE_GRAPH, job_key="job-pending-1")
-        await comfy.submit(SAMPLE_GRAPH, job_key="job-pending-2")
+        pending_id = await comfy.submit(SAMPLE_GRAPH, job_key="job-pending")
 
-        running, pending = await comfy.queue_depth()
-        assert running == 1
-        assert pending == 2
+        assert await comfy.queue_ids() == {running_id, pending_id}
 
         await comfy.await_outcome(running_id, timeout=5)  # drain so fixture teardown is clean
     finally:
         await comfy.close()
+
+
+# ------------------------------------------------------------- lost prompts
+
+
+async def test_prompt_lost_in_a_comfyui_restart_is_reported_on_reconnect(fake_comfy, comfy: ComfyHTTP):
+    """H10: a restart empties ComfyUI's in-memory queue. The reconnect that
+    follows must report the prompt lost at once, not after the full timeout."""
+    fc, _ = fake_comfy
+    fc.state.fault = Fault.ZOMBIE  # keeps the job in the queue until the restart
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="lost")
+    await fc.restart()
+    outcome = await comfy.await_outcome(prompt_id, timeout=10)
+    assert outcome.error is not None and outcome.error.exception_type == "PromptLost"
+    assert DEFAULT_CLASSIFIER.classify(outcome.error) is ErrorClass.TEMPORARY
+
+
+async def test_prompt_lost_without_a_reconnect_is_found_by_the_periodic_check(fake_comfy, comfy: ComfyHTTP, monkeypatch):
+    """H10: no websocket drop to trigger a reconcile -- the sliced wait itself
+    must notice ComfyUI no longer knows the prompt."""
+    monkeypatch.setattr(comfy_http, "_LOST_CHECK_S", 0.2)
+    fc, _ = fake_comfy
+    fc.state.fault = Fault.ZOMBIE
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="lost")
+    await asyncio.sleep(0.1)
+    fc._running = None  # gone, as after a restart, but the socket stays up
+    fc._queue.clear()
+    outcome = await asyncio.wait_for(comfy.await_outcome(prompt_id, timeout=30), timeout=5)
+    assert outcome.error is not None and outcome.error.exception_type == "PromptLost"
 
 
 # --------------------------------------------------------------- front ordering

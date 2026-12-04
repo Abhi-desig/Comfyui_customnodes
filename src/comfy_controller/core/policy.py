@@ -73,6 +73,8 @@ _DEFAULT_RULES: tuple[_Rule, ...] = (
         ErrorClass.TEMPORARY,
         message_substrings=("server busy", "queue is full", "try again later"),
     ),
+    # A ComfyUI restart forgot the prompt (comfy_http.py): nothing ran, so run it again.
+    _Rule(ErrorClass.TEMPORARY, type_substrings=("PromptLost",)),
     # --- PERMANENT ----------------------------------------------------------
     # Missing files / models / checkpoints: retrying changes nothing.
     _Rule(

@@ -44,10 +44,6 @@ class ComfyPort(Protocol):
         """Must also return an outcome that arrived before anyone started waiting."""
         ...
 
-    async def queue_depth(self) -> tuple[int, int]:
-        """(running, pending). Note ComfyUI returns arrays of tuples, not dicts."""
-        ...
-
     async def history(self, prompt_id: str) -> dict[str, Any] | None: ...
 
     async def is_responding(self) -> bool:

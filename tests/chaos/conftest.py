@@ -215,9 +215,6 @@ class RoutingComfy:
             if not path.exists():
                 path.write_bytes(_SCRIPTED_OUTPUT_PNG)
 
-    async def queue_depth(self) -> tuple[int, int]:
-        return await self._real.queue_depth()
-
     async def history(self, prompt_id: str):
         if prompt_id.startswith("scripted-"):
             return None

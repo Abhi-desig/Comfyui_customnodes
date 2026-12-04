@@ -400,9 +400,6 @@ class _ScriptedComfy:
         graph = self._pending.pop(prompt_id, {})
         return self._decide(prompt_id, graph)
 
-    async def queue_depth(self) -> tuple[int, int]:
-        return (0, 0)
-
     async def history(self, prompt_id: str):
         return None
 

@@ -206,7 +206,7 @@ class HealthSupervisor:
         try:
             prompt_id = await self.comfy.submit(_CANARY_GRAPH, job_key, front=True)
             # The adapter keeps every outcome, so one that lands before submit() returns is not lost.
-            await self.comfy.await_outcome(prompt_id, timeout=self.canary_timeout)
+            outcome = await self.comfy.await_outcome(prompt_id, timeout=self.canary_timeout)
         except ComfyValidationError:
             # Our graph is wrong, not the worker: a restart cannot fix that, and HEALTHY
             # would reset the stall clock. BUSY claims nothing and restarts nothing.
@@ -217,6 +217,8 @@ class HealthSupervisor:
         except Exception:
             logger.warning("canary_submit_failed", exc_info=True)
             return HealthVerdict.ZOMBIE
+        if outcome.error is not None and outcome.error.exception_type == "PromptLost":
+            return HealthVerdict.ZOMBIE  # never ran: proves nothing about the worker
         # Any final outcome, success or a node error, means the worker took it off the queue.
         self._last_progress_at = self._clock()
         return HealthVerdict.HEALTHY
