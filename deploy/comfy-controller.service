@@ -35,10 +35,10 @@ WorkingDirectory=/opt/comfy-controller
 EnvironmentFile=/etc/comfy-controller/comfy.env
 # Created owned by comfy every start, so nothing run as root can leave them root-owned (H3, M19).
 LogsDirectory=comfy-controller
-ExecStartPre=+/usr/bin/install -d -o comfy -g comfy /opt/comfy-controller/.comfy_supervisor
-# A fresh heartbeat at start: one left over from a test run 20+ min ago would
-# make the heartbeat check (started with this unit) terminate the box at once.
-ExecStartPre=+/usr/bin/install -o comfy -g comfy -m 0644 /dev/null /opt/comfy-controller/.comfy_supervisor/heartbeat
+# The heartbeat's folder, owned by comfy, and a fresh heartbeat file: one left
+# over from a test run 20+ min ago would make the heartbeat check (started with
+# this unit) terminate the box at once. Same path variable the controller reads.
+ExecStartPre=+/bin/sh -c 'hb="$${COMFYCTL_HEARTBEAT_FILE:-/opt/comfy-controller/.comfy_supervisor/heartbeat}"; install -d -o comfy -g comfy "$$(dirname "$$hb")" && install -o comfy -g comfy -m 0644 /dev/null "$$hb"'
 ExecStart=/opt/comfy-controller/.venv/bin/comfyctl run --config /etc/comfy-controller/controller.yaml /etc/comfy-controller/manifest.yaml
 ExecStopPost=+/opt/comfy-controller/ops/on_controller_stop.sh
 Restart=on-failure

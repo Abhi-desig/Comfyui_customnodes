@@ -32,7 +32,10 @@ CONFIG_DIR="${COMFY_CONFIG_DIR:-/etc/comfy-controller}"
 # shellcheck source=/dev/null
 [ -r "${CONFIG_DIR}/comfy.env" ] && { set -a; . "${CONFIG_DIR}/comfy.env"; set +a; }
 if [ -z "${DEADMAN_HARD_CEILING_MIN:-}" ] && [ -r "${CONFIG_DIR}/deadman.env" ]; then
-    DEADMAN_HARD_CEILING_MIN="$(sed -n 's/^DEADMAN_HARD_CEILING_MIN=//p' "${CONFIG_DIR}/deadman.env")"
+    # A subshell parses it like deadman.sh does (quotes and all) without
+    # bringing the provider key into this environment.
+    # shellcheck source=/dev/null
+    DEADMAN_HARD_CEILING_MIN="$(set +u; . "${CONFIG_DIR}/deadman.env"; printf '%s' "${DEADMAN_HARD_CEILING_MIN:-}")"
 fi
 
 COMFYCTL_BIN="${COMFYCTL_BIN:-/opt/comfy-controller/.venv/bin/comfyctl}"
@@ -51,7 +54,10 @@ fi
 
 # ---- layer 1: the ceiling, from the first start of this pod
 # A typo like "660min" would break the arithmetic and arm nothing: use the default.
-case "${DEADMAN_HARD_CEILING_MIN}" in ''|*[!0-9]*) DEADMAN_HARD_CEILING_MIN=660 ;; esac
+case "${DEADMAN_HARD_CEILING_MIN}" in
+    ''|*[!0-9]*) log "CRITICAL: DEADMAN_HARD_CEILING_MIN='${DEADMAN_HARD_CEILING_MIN}' is not a whole number -- using 660"
+                 DEADMAN_HARD_CEILING_MIN=660 ;;
+esac
 [ -s "${POD_STARTED_FILE}" ] || date +%s > "${POD_STARTED_FILE}"
 started_at="$(cat "${POD_STARTED_FILE}")"
 remaining_s=$(( started_at + DEADMAN_HARD_CEILING_MIN * 60 - $(date +%s) ))
@@ -68,6 +74,8 @@ log "layer 2 armed: heartbeat check every 120s"
 # ---- stream outputs off the pod as they appear: a crash, a stale heartbeat or
 # the ceiling all end in deleting the pod's disk
 if [ -n "${SYNC_DEST:-}" ]; then
+    # The loop exits if its source is missing, and ComfyUI only creates it later.
+    mkdir -p "${COMFYCTL_COMFY_OUTPUT_DIR:-/opt/comfy-controller/output}"
     setsid "${SCRIPT_DIR}/sync_outputs.sh" </dev/null >>"${LOG_DIR}/sync-outputs.log" 2>&1 &
     log "output sync loop started"
 else

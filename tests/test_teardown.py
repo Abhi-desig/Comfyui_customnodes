@@ -25,6 +25,9 @@ def _env(tmp_path: Path) -> dict[str, str]:
     setsid = bin_dir / "setsid"
     setsid.write_text('#!/bin/sh\nexec "$@"\n')
     setsid.chmod(0o755)
+    rclone = bin_dir / "rclone"
+    rclone.write_text(f"#!/bin/sh\necho \"$*\" >> '{tmp_path / 'rclone_calls'}'\n")
+    rclone.chmod(0o755)
     env = dict(os.environ)
     env.update({
         "PATH": f"{bin_dir}:{env['PATH']}",
@@ -34,7 +37,8 @@ def _env(tmp_path: Path) -> dict[str, str]:
         "DEADMAN_LOG_FILE": str(tmp_path / "deadman.log"),
         "COMFYCTL_HEARTBEAT_FILE": str(tmp_path / "hb"),
         "CURL_STUB_LOG": str(tmp_path / "curl.log"),
-        "SYNC_DEST": str(tmp_path / "dest"), "SYNC_BACKEND": "rclone",
+        "SYNC_DEST": str(tmp_path / "dest"), "SYNC_BACKEND": "rclone", "SYNC_INTERVAL_S": "1",
+        "COMFYCTL_COMFY_OUTPUT_DIR": str(tmp_path / "out"),
         "SYNC_LOG_FILE": str(tmp_path / "sync.log"), "SYNC_LOCK_FILE": str(tmp_path / "sync.lock"),
     })
     return env
@@ -70,7 +74,6 @@ def test_stop_hook_keeps_the_provider_key_out_of_the_comfy_sync(tmp_path):
     (tmp_path / "etc").mkdir()
     (tmp_path / "etc" / "deadman.env").write_text("RUNPOD_API_KEY=key-from-deadman-env\n")
     (tmp_path / "out").mkdir()
-    env["SYNC_SRC"] = str(tmp_path / "out")
     rclone = tmp_path / "stub_bin" / "rclone"
     rclone.write_text(f"#!/bin/sh\nenv >> '{tmp_path / 'rclone_env'}'\n")
     rclone.chmod(0o755)
@@ -80,6 +83,20 @@ def test_stop_hook_keeps_the_provider_key_out_of_the_comfy_sync(tmp_path):
     assert "key-from-deadman-env" not in (tmp_path / "rclone_env").read_text()  # sync ran, without the key
     calls = _terminate_calls(tmp_path)
     assert calls and any("key-from-deadman-env" in a for a in calls[0])  # deadman.sh still found it
+
+
+def test_final_sync_reports_a_failed_copy_and_still_snapshots_the_database(tmp_path):
+    env = _env(tmp_path) | {"COMFYCTL_DB_PATH": str(tmp_path / "c.db")}
+    (tmp_path / "out").mkdir()
+    (tmp_path / "c.db").write_bytes(b"")
+    rclone = tmp_path / "stub_bin" / "rclone"
+    rclone.write_text(f"#!/bin/sh\necho \"$*\" >> '{tmp_path / 'rclone_calls'}'\nexit 1\n")
+    rclone.chmod(0o755)
+    proc = subprocess.run([str(OPS / "sync_outputs.sh"), "--once", "--state"], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 1  # the stop hook's "final sync failed" warning can fire
+    calls = (tmp_path / "rclone_calls").read_text().splitlines()
+    assert len(calls) == 2 and "_state/" in calls[1]  # outputs, then the state snapshot anyway
 
 
 def _run_entrypoint(tmp_path: Path, *, controller_exit: int, controller_sleep: float, started_ago_s: int,
@@ -139,5 +156,7 @@ def test_pod_entrypoint_keeps_the_pod_after_a_stop_request(tmp_path):
         time.sleep(2.0)
         assert _terminate_calls(tmp_path) == []
         assert proc.poll() is None  # still alive, so layer 2 can still act
+        # The output sync loop runs on a fresh pod (its source folder didn't exist yet).
+        assert (tmp_path / "rclone_calls").exists()
     finally:
         _stop(proc)

@@ -88,7 +88,7 @@ sync_once() { copy_to "${SYNC_SRC}" "${SYNC_DEST}"; }
 # A consistent copy of the live database (SQLite's backup API, safe while the
 # file is open) plus the logs, so the morning report survives the box.
 sync_state() {
-    snap="$(mktemp -d)"
+    snap="$(mktemp -d "${TMPDIR:-/tmp}/comfy-state.XXXXXX")" || { log "state snapshot skipped: no temp dir"; return 0; }
     if [ -f "${COMFYCTL_DB_PATH}" ]; then
         python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))' \
             "${COMFYCTL_DB_PATH}" "${snap}/$(basename "${COMFYCTL_DB_PATH}")" \
@@ -115,8 +115,11 @@ sync_once_locked() {
             # box is about to be deleted.
             [ "${ONCE}" = 1 ] || return 0
         fi
-        sync_once
+        # Keep sync_once's status: callers use `||`, which turns off set -e here.
+        rc=0
+        sync_once || rc=$?
         flock -u 200
+        return "${rc}"
     else
         # flock not available (e.g. minimal container image): fall back to
         # running unlocked. rclone/aws are safe to overlap; this just risks
