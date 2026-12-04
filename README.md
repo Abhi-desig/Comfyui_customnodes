@@ -101,8 +101,11 @@ sudo cp config/controller.example.yaml /etc/comfy-controller/controller.yaml
 sudo cp your-manifest.yaml /etc/comfy-controller/manifest.yaml
 sudoedit /etc/comfy-controller/comfy.env /etc/comfy-controller/deadman.env /etc/comfy-controller/controller.yaml
 
-# 3. Check the box before you trust it with a night
+# 3. Check the box before you trust it with a night. The controller starts
+#    ComfyUI itself during a run, so for preflight start it by hand, then stop it.
+sudo -u comfy bash -c 'set -a; . /etc/comfy-controller/comfy.env; exec ops/launch_comfyui.sh' &
 comfyctl preflight --config /etc/comfy-controller/controller.yaml --manifest /etc/comfy-controller/manifest.yaml
+kill %1
 
 # 4. Arm the 11 h ceiling. It counts from BOOT: on a box that has already
 #    been up longer than 11 h it fires at once -- start from a fresh box.
