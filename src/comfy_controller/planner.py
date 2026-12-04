@@ -107,6 +107,7 @@ def build_plan(
     assume_seconds: float | None = None,
     gpu_hourly_rate: float | None = None,
     deadline_hours: float | None = None,
+    history_concurrency: int = 1,
 ) -> Plan:
     if not assets:
         raise PlanError("no assets to plan for -- pass a non-empty manifest")
@@ -133,8 +134,11 @@ def build_plan(
         claims = {(r[1], r[2]): r[3] for r in rows}
         retry = max(1.0, len(rows) / sum(claims.values())) if claims else 1.0
         if durations:
-            p50 = statistics.median(durations)
-            p90 = statistics.quantiles(durations, n=10, method="inclusive")[-1] if len(durations) > 1 else durations[0]
+            # A logged job time includes waiting behind the other workers' jobs in
+            # ComfyUI's one queue, so each GPU second shows up ~concurrency times.
+            share = max(1, history_concurrency)
+            p50 = statistics.median(durations) / share
+            p90 = (statistics.quantiles(durations, n=10, method="inclusive")[-1] if len(durations) > 1 else durations[0]) / share
         else:
             p50 = p90 = assume_seconds
         if len(durations) < MIN_CONFIDENT_SAMPLES:
@@ -144,7 +148,7 @@ def build_plan(
 
     # One ComfyUI runs one job at a time, so wall time is the serial sum of job
     # times; controller concurrency does not shorten it.
-    # shortcut: measured job time includes queue wait and judge time; switch to real GPU seconds once run_log.duration is recorded (phase 5)
+    # shortcut: history is assumed to have run at today's concurrency; use real GPU seconds once run_log.duration is recorded (phase 5)
     hours_p50 = sum(w.jobs * w.p50_s for w in workflows) / 3600.0
     hours_p90 = sum(w.jobs * w.p90_s for w in workflows) / 3600.0
 

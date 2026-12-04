@@ -86,7 +86,6 @@ class FakeComfyState:
     emit_before_response: bool = False
     queue_then_drop_response: bool = False
     argv: list[str] = field(default_factory=lambda: ["main.py"])
-    restarts: int = 0
 
     def fault_active(self) -> bool:
         return self.fault is not Fault.NONE and self.submitted_count > self.fault_after_n_jobs
@@ -145,7 +144,6 @@ class FakeComfy:
             await ws.close()
         self._sockets.clear()
         self.state.fault = Fault.NONE
-        self.state.restarts += 1
         self._worker = asyncio.create_task(self._prompt_worker())
 
     # ------------------------------------------------------------------- ws plumbing

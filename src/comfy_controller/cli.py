@@ -332,6 +332,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         assume_seconds=args.assume_seconds,
         gpu_hourly_rate=args.gpu_hourly_rate,
         deadline_hours=resolve_deadline_hours(deadline=args.deadline, hours=args.hours, now=dt.datetime.now()),
+        history_concurrency=cfg.concurrency,
     )
 
     if args.json:

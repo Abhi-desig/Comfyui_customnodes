@@ -157,22 +157,21 @@ journalctl -u comfy-controller.service -f
 ```
 
 If the supervisor's restart-intensity ceiling was hit (see next section),
-resuming the controller process is not enough by itself — clear the hold
-first or it will refuse to restart ComfyUI again.
+fix the cause before you resume: the hold lives only in the controller
+process's memory, so restarting the controller clears it.
 
 ### Restart-intensity ceiling ("held")
 
 `HealthSupervisor` caps how many restarts it will attempt in a rolling
 window (`intensity_max_restarts` within `intensity_window` seconds,
-defaults 5 / 600s) and then hands the problem to a human rather than
-restart-looping forever — restart loops make VRAM fragmentation *worse*,
-not better. If you see repeated `restart_intensity_ceiling_hit` in the
-controller's log, something is genuinely broken (not just flaky), and the
-supervisor is intentionally not going to keep trying on its own. Diagnose
+defaults 3 / 600s) and then stops the run rather than restart-looping
+forever — restart loops make VRAM fragmentation *worse*, not better. This
+is the only crash limit. If you see `restart_intensity_ceiling_hit` in the
+controller's log, something is genuinely broken (not just flaky). Diagnose
 the actual cause (§1, and the ComfyUI log at
-`$COMFYUI_LOG_DIR/comfyui-latest.log`) before clearing the hold — clearing
-it without fixing the underlying problem just spends the next five
-restarts the same way.
+`$COMFYUI_LOG_DIR/comfyui-latest.log`) before restarting the controller —
+restarting without fixing the underlying problem just spends the next
+three restarts the same way.
 
 ## 4. Approving parked assets
 

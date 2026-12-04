@@ -56,6 +56,20 @@ async def test_zombie_is_detected_via_front_running_canary():
         await _teardown(fc, client, sup)
 
 
+async def test_quiet_but_healthy_comfyui_passes_the_canary():
+    """The other half of zombie detection (H8): the canary must actually run on a
+    healthy ComfyUI. The old canary used a node type nothing registers, so real
+    ComfyUI rejected it and every quiet, healthy server looked like a zombie."""
+    fc, client = await _make_pair(FakeComfyState())
+    sup = HealthSupervisor(client, stall_timeout=0.05, canary_timeout=2.0, gpu_util_fn=lambda: 1.0, launch_argv=None)
+    try:
+        await asyncio.sleep(0.1)
+        assert await sup.assess() is HealthVerdict.HEALTHY
+        assert fc.state.submitted_count == 1  # the canary was accepted and ran
+    finally:
+        await _teardown(fc, client, sup)
+
+
 async def test_slow_job_stays_healthy_or_busy_and_is_never_restarted():
     """The single most important behaviour: a legitimately long-running job
     must NEVER be restarted just because it goes quiet between progress

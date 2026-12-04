@@ -417,6 +417,18 @@ def test_concurrency_does_not_change_wall_time(tmp_path, capsys):
     assert hours[0][1] == pytest.approx(8 * 60 / 3600)
 
 
+def test_history_logged_at_concurrency_counts_each_gpu_second_once(tmp_path):
+    """Last night: 4 workers, 60 s of GPU per job, one ComfyUI queue. Each logged
+    job time is ~240 s (waiting behind the other 3). 40 jobs really took 40 min,
+    so a 1 h deadline fits -- summing the raw logged times would say 2.7 h."""
+    db = _make_db(tmp_path)
+    _seed(db, [240.0] * 40)
+    new = [Asset(id=f"n{i}", workflow="wf.json") for i in range(40)]
+    plan = build_plan(new, db_path=db, rubric=RubricConfig(), deadline_hours=1.0, history_concurrency=4)
+    assert plan.hours_p90 == pytest.approx(40 * 60 / 3600)
+    assert plan.verdict == "comfortable"
+
+
 def test_cmd_plan_missing_assume_seconds_errors_via_main(tmp_path, capsys):
     wf = _write_workflow(tmp_path)
     manifest = tmp_path / "m.yaml"

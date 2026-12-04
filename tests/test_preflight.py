@@ -358,14 +358,28 @@ async def test_check_slack_warns_on_webhook_only_never_posts(tmp_path, monkeypat
 # ------------------------------------------------------------------ end-to-end
 
 
-async def test_check_end_to_end_skips_without_manifest():
+async def test_check_end_to_end_warns_without_manifest():
+    # Not SKIP: with no manifest nothing tests the judge key, so it must not say "SAFE" silently.
     from comfy_controller.adapters.comfy_http import ComfyHTTP
 
     comfy = ComfyHTTP("http://127.0.0.1:1")
     judge = FakeJudge()
     result = await preflight.check_end_to_end(comfy, judge, None, None, 5.0)
-    assert result.status is preflight.Status.SKIP
+    assert result.status is preflight.Status.WARN
     await comfy.close()
+
+
+def test_check_heartbeat_dir_writes_nothing_and_fails_when_unwritable(tmp_path):
+    hb = tmp_path / "missing" / ".comfy_supervisor" / "heartbeat"
+    assert preflight.check_heartbeat_dir(str(hb)).status is preflight.Status.PASS
+    assert not (tmp_path / "missing").exists()  # nothing created
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0o555)
+    try:
+        result = preflight.check_heartbeat_dir(str(locked / "hb" / "heartbeat"))
+        assert result.status is preflight.Status.FAIL and "install -d" in result.remediation
+    finally:
+        locked.chmod(0o755)
 
 
 async def test_check_end_to_end_pass_against_real_fakecomfy(tmp_path):

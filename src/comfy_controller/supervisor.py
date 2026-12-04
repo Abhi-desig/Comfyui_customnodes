@@ -37,9 +37,13 @@ from .ports import ComfyPort
 
 logger = structlog.get_logger(__name__)
 
-# A minimal API-format graph. Content is irrelevant -- the canary only exists
-# to prove the queue is being consumed, so it must be as cheap as possible.
-_CANARY_GRAPH: dict[str, Any] = {"1": {"class_type": "_supervisor_canary", "inputs": {}}}
+# The cheapest graph real ComfyUI accepts: built-in nodes only, no model, and an
+# output node (ComfyUI rejects a graph without one). PreviewImage writes to temp/,
+# not output/. The canary only exists to prove the queue is being consumed.
+_CANARY_GRAPH: dict[str, Any] = {
+    "1": {"class_type": "EmptyImage", "inputs": {"width": 8, "height": 8, "batch_size": 1, "color": 0}},
+    "2": {"class_type": "PreviewImage", "inputs": {"images": ["1", 0]}},
+}
 
 # WS event types that count as "the worker is alive and doing something".
 _PROGRESS_EVENTS = frozenset({"progress", "executing"})

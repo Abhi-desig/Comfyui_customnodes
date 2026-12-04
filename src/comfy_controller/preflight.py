@@ -263,6 +263,21 @@ def check_disk_space(output_dir: str | None, min_free_gb: float) -> PreflightRes
     return PreflightResult("disk_space", Status.PASS, f"{free_gb:.1f} GiB free at {path}{note}")
 
 
+def check_heartbeat_dir(heartbeat_file: str) -> PreflightResult:
+    """Writes nothing: the old check wrote the real heartbeat file (M19). The
+    controller must be able to create the file, or the dead-man's switch kills
+    a healthy run about 15 minutes in."""
+    d = Path(heartbeat_file).absolute().parent
+    while not d.exists() and d != d.parent:
+        d = d.parent
+    if not os.access(d, os.W_OK):
+        return PreflightResult(
+            "heartbeat_dir", Status.FAIL, f"{d} is not writable by this user, so the heartbeat can't be written",
+            f"create it owned by the service user: install -d -o comfy -g comfy {Path(heartbeat_file).parent}",
+        )
+    return PreflightResult("heartbeat_dir", Status.PASS, f"heartbeat can be written under {d}")
+
+
 async def check_slack(cfg: AppConfig, *, client: Any = None) -> PreflightResult:
     """auth.test validates the bot token without posting; a webhook has no such call."""
     if cfg.notifier != "slack":
@@ -291,7 +306,11 @@ async def check_end_to_end(
 ) -> PreflightResult:
     """One real generation, read back from disk, then one real judge call."""
     if workflow is None:
-        return PreflightResult("end_to_end", Status.SKIP, "no --manifest given")
+        # WARN, not SKIP: without this check nothing has tested the judge key or the output folder.
+        return PreflightResult(
+            "end_to_end", Status.WARN, "not run: no --manifest given, so generation and the judge are untested",
+            "pass --manifest to test one real generation and judge call.",
+        )
     label, graph = workflow
     t0 = time.monotonic()
     job_key = f"preflight-e2e-{uuid.uuid4().hex[:8]}"
@@ -357,6 +376,7 @@ async def run(
         results.append(await _safe("launch_flags", check_launch_flags, argv))
         results.append(await _safe("models_nodes", check_models_nodes, session, cfg.comfy_base_url, workflows))
         results.append(await _safe("disk_space", check_disk_space, cfg.comfy_output_dir, min_free_gb))
+        results.append(await _safe("heartbeat_dir", check_heartbeat_dir, cfg.heartbeat_file))
         results.append(await _safe("slack", check_slack, cfg))
         if quick:
             results.append(PreflightResult("end_to_end", Status.SKIP, "--quick"))
