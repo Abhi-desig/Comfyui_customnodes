@@ -299,14 +299,9 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             args.config,
             manifest_path=args.manifest,
             quick=args.quick,
-            loop_count=args.loop,
-            loop_minutes=args.loop_minutes,
-            loop_interval_s=args.loop_interval_s,
             comfyui_log_file=args.comfyui_log_file,
-            heartbeat_file=args.heartbeat_file,
             min_free_gb=args.min_free_gb,
             e2e_timeout_s=args.e2e_timeout_s,
-            test_image_path=args.test_image,
         )
     )
 
@@ -322,7 +317,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     touches the network.
     """
     from .adapters.claude_judge import RubricConfig
-    from .planner import TokenAssumptions, build_plan, exit_code, plan_to_dict, render_text, resolve_deadline_hours
+    from .planner import build_plan, exit_code, plan_to_dict, render_text, resolve_deadline_hours
 
     cfg = AppConfig.load(args.config)
     assets = load_manifest(args.manifest, workflow_dir=cfg.workflow_dir, max_frame_count=cfg.max_frame_count)
@@ -330,23 +325,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
     rubric_path = Path(cfg.rubric_path)
     rubric = RubricConfig.from_yaml(rubric_path) if rubric_path.exists() else RubricConfig()
 
-    concurrency = args.concurrency if args.concurrency is not None else cfg.concurrency
-    deadline_hours = resolve_deadline_hours(deadline=args.deadline, hours=args.hours, now=dt.datetime.now())
-
     plan = build_plan(
         assets,
         db_path=cfg.db_path,
-        concurrency=concurrency,
         rubric=rubric,
         assume_seconds=args.assume_seconds,
         gpu_hourly_rate=args.gpu_hourly_rate,
-        deadline_hours=deadline_hours,
-        token_assumptions=TokenAssumptions(
-            input_tokens_per_call=args.assume_input_tokens,
-            output_tokens_per_call=args.assume_output_tokens,
-            cache_read_tokens_per_call=args.assume_cache_read_tokens,
-            cache_creation_tokens_first_call=args.assume_cache_read_tokens,
-        ),
+        deadline_hours=resolve_deadline_hours(deadline=args.deadline, hours=args.hours, now=dt.datetime.now()),
     )
 
     if args.json:
@@ -421,17 +406,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_preflight.add_argument("--config", required=True)
     p_preflight.add_argument("--manifest", default=None, help="Manifest to check workflow-specific requirements against.")
     p_preflight.add_argument(
-        "--quick", action="store_true", help="Skip the paid Anthropic check and the full end-to-end check."
-    )
-    p_preflight.add_argument(
-        "--loop", type=int, default=None, metavar="N", help="Repeat the end-to-end check N times (a stability soak)."
-    )
-    p_preflight.add_argument(
-        "--loop-minutes", type=float, default=None, metavar="M",
-        help="Repeat the end-to-end check for M minutes instead of a fixed count.",
-    )
-    p_preflight.add_argument(
-        "--loop-interval-s", type=float, default=30.0, help="Delay between soak iterations (default 30s)."
+        "--quick", action="store_true", help="Skip the end-to-end check (a real generation and a paid judge call)."
     )
     p_preflight.add_argument(
         "--comfyui-log-file", default=None,
@@ -439,21 +414,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: $COMFYUI_LOG_DIR/comfyui-latest.log).",
     )
     p_preflight.add_argument(
-        "--heartbeat-file", default=None,
-        help="Override the heartbeat path checked for writability "
-        "(default: $DEADMAN_HEARTBEAT_FILE or .comfy_supervisor/heartbeat).",
-    )
-    p_preflight.add_argument(
         "--min-free-gb", type=float, default=10.0,
         help="Minimum free disk space (GiB) at the output directory before this fails (default 10).",
     )
     p_preflight.add_argument(
         "--e2e-timeout-s", type=float, default=300.0,
-        help="Timeout for each real ComfyUI generation this check submits (default 300s).",
-    )
-    p_preflight.add_argument(
-        "--test-image", default=None,
-        help="Path to an image to use for the Anthropic judge check instead of the bundled placeholder.",
+        help="Timeout for the real ComfyUI generation the end-to-end check submits (default 300s).",
     )
     p_preflight.set_defaults(func=cmd_preflight)
 
@@ -469,28 +435,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--hours", type=float, default=None, help="Deadline expressed as hours from now, instead of --deadline."
     )
     p_plan.add_argument(
-        "--concurrency", type=int, default=None, help="Override the config's concurrency for this estimate."
-    )
-    p_plan.add_argument(
         "--assume-seconds", type=float, default=None,
         help="Per-job duration to assume for a workflow with no run_log history. Required if any workflow "
         "in the manifest has never been run before.",
     )
     p_plan.add_argument(
         "--gpu-hourly-rate", type=float, default=None, help="USD/hour for the rented GPU pod, to estimate GPU spend."
-    )
-    p_plan.add_argument(
-        "--assume-input-tokens", type=int, default=1200,
-        help="Assumed input tokens per judge API call (default 1200).",
-    )
-    p_plan.add_argument(
-        "--assume-output-tokens", type=int, default=350,
-        help="Assumed output tokens per judge API call (default 350).",
-    )
-    p_plan.add_argument(
-        "--assume-cache-read-tokens", type=int, default=2500,
-        help="Assumed cached system-prompt tokens (rubric + exemplars) re-read on every judge call after "
-        "the first one in the batch (default 2500).",
     )
     p_plan.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of the summary.")
     p_plan.set_defaults(func=cmd_plan)

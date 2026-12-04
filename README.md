@@ -130,17 +130,17 @@ comfyctl plan --config /etc/comfy-controller/controller.env.yaml manifest.yaml \
 ```
 
 It estimates wall-clock time, judge spend, and GPU cost from the batch's own
-`run_log` history (median *and* p90 per-job duration, the observed QC-retry
-rate, and any observed prefilter short-circuit rate -- see `config/rubric.yaml`
-and `adapters/prefilter.py`), then prints a verdict against `--deadline HH:MM`
-(or `--hours N`): **fits comfortably**, **tight** (the median estimate clears
-it, the p90 tail doesn't), or **will not finish** -- with the concrete
-concurrency/asset-count/deadline changes that would fix it, not a bare "no".
+`run_log` history (p50 *and* p90 per-job duration and the observed QC-retry
+rate), then prints a verdict against `--deadline HH:MM` (or `--hours N`):
+**fits comfortably**, **tight** (the p50 estimate clears it, the p90 tail
+doesn't), or **will not finish**. Wall time is the serial sum of job times:
+one ComfyUI runs one job at a time, so `concurrency` does not shorten it.
+Judge spend uses assumed per-call token counts (`plan` never calls the API).
 
 A workflow with no track record yet has no duration to measure, so `plan`
-refuses to guess one -- pass `--assume-seconds` explicitly, and the output
-says plainly which source (`history` vs `assumed`) backed each number, along
-with the sample size behind it. `--json` gives the same numbers for
+refuses to guess one -- pass `--assume-seconds` explicitly. Each workflow line
+shows the sample size behind it, and thin history (under 5 jobs) gets a
+warning. `--json` gives the same numbers for
 scripting, and the process exits non-zero exactly when the verdict is "will
 not finish", so it can gate an automated overnight start:
 
