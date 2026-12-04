@@ -257,6 +257,38 @@ async def test_start_refuses_when_another_comfyui_already_answers(tmp_path):
         await _teardown(fc, client, sup)
 
 
+class _NothingAnswers:
+    async def is_responding(self) -> bool:
+        return False
+
+
+async def test_start_fails_when_the_launcher_exits_before_comfyui_answers(tmp_path):
+    sup = HealthSupervisor(_NothingAnswers(), launch_argv=[sys.executable, "-c", "raise SystemExit(1)"],  # type: ignore[arg-type]
+                           marker_dir=tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="exited with 1"):
+            await asyncio.wait_for(sup.start(), timeout=10)
+    finally:
+        await sup.aclose()
+
+
+async def test_start_gives_up_at_the_launch_deadline(tmp_path):
+    now = [0.0]
+
+    async def jump_past_deadline(_d: float) -> None:
+        now[0] += supervisor_module._LAUNCH_READY_TIMEOUT_S + 1
+
+    sup = HealthSupervisor(_NothingAnswers(), launch_argv=[sys.executable, "-c", "import time; time.sleep(60)"],  # type: ignore[arg-type]
+                           clock=lambda: now[0], sleep=jump_past_deadline, marker_dir=tmp_path)
+    try:
+        with pytest.raises(TimeoutError, match="did not answer"):
+            await sup.start()
+        assert sup._proc is not None and sup._proc.returncode is None  # left for aclose() to stop
+    finally:
+        await sup.aclose()
+    assert sup._proc.returncode is not None
+
+
 # -------------------------------------------------------------------- guard node
 
 
