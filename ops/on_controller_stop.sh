@@ -41,12 +41,10 @@ case "${EXIT_STATUS:-}" in
        exit 0 ;;
 esac
 
-# The provider key and sync settings live in root-only env files; this hook
-# runs as root, the controller (which no longer needs the key) does not.
-for f in deadman.env comfy.env; do
-    # shellcheck source=/dev/null
-    [ -r "${CONFIG_DIR}/${f}" ] && { set -a; . "${CONFIG_DIR}/${f}"; set +a; }
-done
+# Sync settings. NOT deadman.env: the sync below runs as comfy and inherits
+# this environment; deadman.sh reads the provider key itself, as root.
+# shellcheck source=/dev/null
+[ -r "${CONFIG_DIR}/comfy.env" ] && { set -a; . "${CONFIG_DIR}/comfy.env"; set +a; }
 
 log "${reason} -- final sync (outputs, database, logs), then terminating the instance"
 sync_cmd=("${SCRIPT_DIR}/sync_outputs.sh" --once --state)

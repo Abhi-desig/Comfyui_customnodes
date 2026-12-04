@@ -95,7 +95,8 @@ sync_state() {
             || log "database snapshot failed: ${COMFYCTL_DB_PATH}"
     fi
     cp -r "$(dirname "${SYNC_LOG_FILE}")" "${snap}/logs" 2>/dev/null || true
-    copy_to "${snap}" "${SYNC_DEST%/}/_state" || log "state sync failed"
+    # One folder per run, so the next night doesn't overwrite this one's record.
+    copy_to "${snap}" "${SYNC_DEST%/}/_state/$(date -u +%Y%m%dT%H%M%SZ)" || log "state sync failed"
     rm -rf "${snap}"
 }
 
@@ -109,8 +110,10 @@ sync_once_locked() {
         # flush) waits for it instead, or the last outputs never leave (M12).
         if [ "${ONCE}" = 1 ]; then lock_args=(-w "${SYNC_ONCE_WAIT_S}"); else lock_args=(-n); fi
         if ! flock "${lock_args[@]}" 200; then
-            log "another sync is already in flight (lock: ${SYNC_LOCK_FILE}), skipping this pass"
-            return 0
+            log "another sync is already in flight (lock: ${SYNC_LOCK_FILE})"
+            # The final flush syncs anyway: overlapping copies are safe, and the
+            # box is about to be deleted.
+            [ "${ONCE}" = 1 ] || return 0
         fi
         sync_once
         flock -u 200
@@ -137,10 +140,12 @@ done
 log "starting: backend=${SYNC_BACKEND} src=${SYNC_SRC} dest=${SYNC_DEST}"
 
 if [ "${ONCE}" = 1 ]; then
-    sync_once_locked
-    [ "${STATE}" = 1 ] && sync_state
+    rc=0
+    sync_once_locked || { rc=1; log "outputs pass failed"; }
+    # Snapshot the database even when an output copy failed.
+    if [ "${STATE}" = 1 ]; then sync_state; fi
     log "single pass complete"
-    exit 0
+    exit "${rc}"
 fi
 
 trap 'log "stopping watch loop"; exit 0' TERM INT

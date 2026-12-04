@@ -44,3 +44,12 @@ def test_provider_key_only_in_the_deadman_env_template():
     comfy_env = (ROOT / "ops" / "env" / "comfy.env.example").read_text()
     assert "RUNPOD_API_KEY" not in comfy_env and "LAMBDA_API_KEY" not in comfy_env
     assert "RUNPOD_API_KEY" in (ROOT / "ops" / "env" / "deadman.env.example").read_text()
+
+
+@pytest.mark.parametrize("name", ["comfy.env.example", "deadman.env.example"])
+def test_env_templates_have_no_inline_comments(name):
+    # systemd's EnvironmentFile= keeps a mid-line "#" as part of the value:
+    # "SYNC_BACKEND=rclone  # rclone | s3" broke the sync service all night.
+    for line in (ROOT / "ops" / "env" / name).read_text().splitlines():
+        if line and not line.startswith("#"):
+            assert "#" not in line, line

@@ -74,16 +74,14 @@ stopped.
   Independent of all of the above:
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Dead-man's switch (ops/deadman.sh + deploy/comfy-deadman*)           │
-│  Layer 1: shutdown -h +N, armed at boot, before anything else starts, │
-│           with fallbacks (at / detached sleep+poweroff) if that fails │
-│           to arm, and an OnFailure= alert unit if even those do.      │
+│  Layer 1: 11 h after boot, terminate via the provider API (a systemd  │
+│           OnBootSec timer; ops/pod_entrypoint.sh on a RunPod pod).    │
 │  Layer 2: systemd timer checks a controller heartbeat file; stale ->  │
 │           terminate via provider API (pluggable), else local shutdown │
 │           + an escalation ladder if THAT fails too.                   │
-│  Layer 2.5: comfy-controller.service's ExecStopPost calls the SAME    │
-│           termination path proactively on a clean batch finish, so    │
-│           a successful run doesn't have to wait for the heartbeat to  │
-│           go stale (or for layer 1) before the box stops billing.     │
+│  Layer 2.5: ops/on_controller_stop.sh calls the SAME termination path │
+│           when the controller exits 0 (finished) or 3 (halted) --     │
+│           never on a stop/restart or a crash.                         │
 │  Layer 3: in-process budget counters -- defense in depth ONLY.        │
 └──────────────────────────────────────────────────────────────────────┘
 ```

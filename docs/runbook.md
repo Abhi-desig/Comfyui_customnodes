@@ -233,42 +233,24 @@ Don't assume it's armed — check both layers explicitly before walking away
 from the box for the night.
 
 ```bash
-# One-shot status report covering both layers (also reports layer 1's
-# fallback mechanisms -- the 'at' queue and any detached background
-# sleep+poweroff process -- which only matter if 'shutdown -h +N' itself
-# failed to arm; see below)
+# One-shot status report covering both layers
 $REPO/ops/deadman.sh status
 
-# Layer 1 (fixed boot-ceiling shutdown) -- confirm systemd actually has one scheduled
-cat /run/systemd/shutdown/scheduled 2>/dev/null || echo "NOT ARMED via shutdown(8) -- see below"
-# If that file doesn't exist, `shutdown -h +N` itself didn't arm -- but that
-# does NOT necessarily mean layer 1 is unarmed: arm_boot_shutdown() falls
-# back to an 'at' job, then a fully detached background sleep+poweroff,
-# neither of which need systemd-logind/D-Bus. Check those before assuming
-# nothing is armed:
-atq 2>/dev/null                                  # an 'at' job fallback would show here
-pgrep -fa 'sleep [0-9]+ && { systemctl poweroff'  # the background-sleep fallback would show here
-# If NONE of the three show anything, layer 1 genuinely failed to arm --
-# check why and re-run the boot unit:
-systemctl status comfy-deadman-boot.service
-journalctl -u comfy-deadman-boot.service -b --no-pager
-systemctl restart comfy-deadman-boot.service   # re-arms it manually if needed
-# Also check whether its OnFailure= alert fired (wall(1) message / a
-# daemon.crit journal line from comfy-deadman-alert.service) -- if it did
-# and you didn't see it live, that's your signal something needs fixing:
-journalctl -u comfy-deadman-alert.service -b --no-pager
+# Layer 1 (terminate 11 h after boot) -- the timer must show a NEXT time:
+systemctl list-timers comfy-deadman-ceiling.timer
+#   on a RunPod pod (no systemd) look for the ceiling process instead:
+pgrep -fa 'layer1 ceiling'
+# If neither shows anything, arm it:
+sudo systemctl enable --now comfy-deadman-ceiling.timer   # only on a box up < 11 h: it fires at once otherwise
 
 # Layer 2 (heartbeat watchdog) -- confirm the timer is actually scheduled...
 systemctl list-timers comfy-deadman.timer
-# ...and that the heartbeat file is fresh (should be seconds/minutes old,
-# not hours -- if the controller hasn't finished starting yet, or isn't
-# running at all, this will look missing/stale, which the watchdog treats
-# as fail-safe, not a bug -- see "Heartbeat contract" just below):
-stat $DEADMAN_HEARTBEAT_FILE
+# ...and that the heartbeat file is fresh (seconds or minutes old, not hours;
+# a controller still starting up gets DEADMAN_STARTUP_GRACE_MIN):
+stat $COMFYCTL_HEARTBEAT_FILE
 ```
 
-If layer 1 shows nothing scheduled **and** nothing in the `at` queue **and**
-no background fallback process, **stop and fix that before leaving the box
+If layer 1 is not armed, **stop and fix that before leaving the box
 unattended overnight** — it's the one layer that's supposed to hold even
 when everything else fails, so it not being armed is the single
 highest-severity thing this runbook covers.
@@ -283,8 +265,8 @@ This is the precise spec layer 2 needs on the controller side, and what
 `BatchRunner._maybe_touch_heartbeat` (`src/comfy_controller/runner.py`)
 implements:
 
-- **Path**: `$DEADMAN_HEARTBEAT_FILE` / `RunnerConfig.heartbeat_file`
-  (`AppConfig.heartbeat_file`, overridable via `COMFYCTL_HEARTBEAT_FILE`),
+- **Path**: `$COMFYCTL_HEARTBEAT_FILE` (read by both the controller and
+  `ops/deadman.sh`; `AppConfig.heartbeat_file` in YAML),
   default `/opt/comfy-controller/.comfy_supervisor/heartbeat` (shares
   `HealthSupervisor`'s existing `marker_dir` so there's one state directory
   to know about, not two).

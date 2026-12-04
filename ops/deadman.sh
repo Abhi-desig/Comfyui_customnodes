@@ -63,7 +63,6 @@
 #   ops/deadman.sh check-heartbeat     # layer 2 -- see deploy/comfy-deadman.service + .timer
 #   ops/deadman.sh terminate <reason>  # unconditional terminate: layer 1's ceiling, and
 #                                       # ops/on_controller_stop.sh on a CLEAN controller exit
-#   ops/deadman.sh notify <message>    # post to SLACK_WEBHOOK_URL (no-op when unset)
 #   ops/deadman.sh status              # human-readable report of both layers
 #
 # Safe to re-run: check-heartbeat is a pure read unless it actually decides
@@ -73,6 +72,13 @@
 # already-terminating/terminated instance is not harmful).
 
 set -euo pipefail
+
+# The provider key lives only in this root-only file. Reading it here (rather
+# than in every caller) keeps it out of the environment of anything the
+# callers start as the comfy user.
+DEADMAN_ENV_FILE="${COMFY_CONFIG_DIR:-/etc/comfy-controller}/deadman.env"
+# shellcheck source=/dev/null
+if [ -r "${DEADMAN_ENV_FILE}" ]; then set -a; . "${DEADMAN_ENV_FILE}"; set +a; fi
 
 # --------------------------------------------------------------------------
 # Configuration (override via environment; see ops/env/*.env.example)
@@ -453,7 +459,7 @@ status() {
     echo "-- layer 1 (terminate ${DEADMAN_HARD_CEILING_MIN}min after boot) --"
     if command -v systemctl >/dev/null 2>&1; then
         systemctl list-timers comfy-deadman-ceiling.timer --no-pager 2>&1 || true
-    elif pgrep -f 'deadman.sh terminate layer1' >/dev/null 2>&1; then
+    elif pgrep -f 'layer1 ceiling' >/dev/null 2>&1; then
         echo "armed by ops/pod_entrypoint.sh (background ceiling process is running)"
     else
         echo "NOT armed: no systemd timer and no pod_entrypoint.sh ceiling process -- see docs/runbook.md sect 6"
@@ -489,10 +495,9 @@ status() {
 case "${1:-}" in
     check-heartbeat)   check_heartbeat ;;
     terminate)         terminate_instance "${2:?usage: $0 terminate <reason>}" ;;
-    notify)            notify "${2:?usage: $0 notify <message>}" ;;
     status)            status ;;
     *)
-        echo "usage: $0 {check-heartbeat|terminate <reason>|notify <message>|status}" >&2
+        echo "usage: $0 {check-heartbeat|terminate <reason>|status}" >&2
         exit 2
         ;;
 esac

@@ -413,6 +413,33 @@ async def test_claim_next_uses_deterministic_job_key_fn(tmp_path):
 # ---------------------------------------------------------------- heartbeat
 
 
+@pytest.mark.parametrize(("verdict", "touched"), [("busy", True), ("healthy", True), ("zombie", False)])
+async def test_supervisor_loop_touches_heartbeat_only_for_a_live_comfyui(tmp_path, verdict, touched):
+    """H7 through the real loop: a busy/healthy tick vouches for the run, a
+    zombie tick never does (that run must be allowed to go stale)."""
+    from comfy_controller.adapters.console_notifier import ConsoleNotifier
+    from comfy_controller.models import HealthVerdict
+
+    class _Sup:
+        restart_count = 0
+        held = False
+
+        async def tick(self):
+            return HealthVerdict(verdict)
+
+    hb = tmp_path / "heartbeat"
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=_Sup(), notifier=ConsoleNotifier(),  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=hb, heartbeat_interval_s=0.0, tick_interval_s=0.02),
+    )
+    runner._last_progress_at = runner._clock()
+    loop = asyncio.create_task(runner._supervisor_loop())
+    await asyncio.sleep(0.2)
+    runner._stop_event.set()
+    await loop
+    assert hb.exists() is touched
+
+
 async def test_supervisor_keeps_heartbeat_fresh_during_one_long_job_but_not_forever(tmp_path):
     """H7: every worker waits on one 25-minute job, so no worker checkpoint
     fires, and a 20-minute stale limit used to kill this healthy run. The

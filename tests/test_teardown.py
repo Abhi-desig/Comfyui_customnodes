@@ -62,7 +62,28 @@ def test_stop_hook_tears_down_only_on_finish_or_halt(tmp_path, exit_code, exit_s
     assert bool(_terminate_calls(tmp_path)) is tears_down
 
 
-def _run_entrypoint(tmp_path: Path, *, controller_exit: int, controller_sleep: float, started_ago_s: int):
+def test_stop_hook_keeps_the_provider_key_out_of_the_comfy_sync(tmp_path):
+    # The sync runs as comfy and inherits the hook's environment; the key is
+    # read by deadman.sh itself, from the root-only deadman.env.
+    env = _env(tmp_path) | {"EXIT_CODE": "exited", "EXIT_STATUS": "0"}
+    del env["RUNPOD_API_KEY"]
+    (tmp_path / "etc").mkdir()
+    (tmp_path / "etc" / "deadman.env").write_text("RUNPOD_API_KEY=key-from-deadman-env\n")
+    (tmp_path / "out").mkdir()
+    env["SYNC_SRC"] = str(tmp_path / "out")
+    rclone = tmp_path / "stub_bin" / "rclone"
+    rclone.write_text(f"#!/bin/sh\nenv >> '{tmp_path / 'rclone_env'}'\n")
+    rclone.chmod(0o755)
+
+    subprocess.run([str(OPS / "on_controller_stop.sh")], env=env, capture_output=True, timeout=30)
+
+    assert "key-from-deadman-env" not in (tmp_path / "rclone_env").read_text()  # sync ran, without the key
+    calls = _terminate_calls(tmp_path)
+    assert calls and any("key-from-deadman-env" in a for a in calls[0])  # deadman.sh still found it
+
+
+def _run_entrypoint(tmp_path: Path, *, controller_exit: int, controller_sleep: float, started_ago_s: int,
+                    ceiling_min: str = "660"):
     controller = tmp_path / "comfyctl"
     controller.write_text(f"#!/bin/sh\nsleep {controller_sleep}\nexit {controller_exit}\n")
     controller.chmod(0o755)
@@ -70,7 +91,7 @@ def _run_entrypoint(tmp_path: Path, *, controller_exit: int, controller_sleep: f
     started.write_text(str(int(time.time()) - started_ago_s))
     env = _env(tmp_path) | {
         "COMFYCTL_BIN": str(controller), "COMFYCTL_ARGS": "", "POD_STARTED_FILE": str(started),
-        "LOG_DIR": str(tmp_path / "logs"), "POD_RUN_START_SH": "0", "DEADMAN_HARD_CEILING_MIN": "660",
+        "LOG_DIR": str(tmp_path / "logs"), "POD_RUN_START_SH": "0", "DEADMAN_HARD_CEILING_MIN": ceiling_min,
     }
     return subprocess.Popen(["bash", str(OPS / "pod_entrypoint.sh")], env=env, start_new_session=True,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -90,10 +111,12 @@ def _stop(proc: subprocess.Popen) -> None:
     proc.wait(timeout=5)
 
 
-def test_pod_entrypoint_ceiling_counts_from_pod_start_and_calls_the_provider(tmp_path):
+@pytest.mark.parametrize("ceiling_min", ["660", "660min"])  # a typo falls back to the default, still armed
+def test_pod_entrypoint_ceiling_counts_from_pod_start_and_calls_the_provider(tmp_path, ceiling_min):
     # The pod started 11 h minus 1 s ago: the ceiling must fire in about a
     # second, through the provider API, while the controller is still running.
-    proc = _run_entrypoint(tmp_path, controller_exit=0, controller_sleep=60, started_ago_s=660 * 60 - 1)
+    proc = _run_entrypoint(tmp_path, controller_exit=0, controller_sleep=60, started_ago_s=660 * 60 - 1,
+                           ceiling_min=ceiling_min)
     try:
         assert _wait_for(lambda: _terminate_calls(tmp_path), timeout=10)
         assert "layer1 ceiling" in (tmp_path / "deadman.log").read_text()

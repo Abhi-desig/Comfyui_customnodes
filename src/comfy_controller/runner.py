@@ -378,6 +378,8 @@ class BatchRunner:
     async def run(self, assets: list[Asset] | None = None) -> bool:
         """Returns True when every asset reached a final state, False when the
         run stopped early (budget, restart limit, stop request)."""
+        # Reset first, so a stop request during load/reconcile below still counts.
+        self._stop_event.clear()
         if assets:
             await self.store.load_batch(assets)
 
@@ -393,7 +395,6 @@ class BatchRunner:
         self._last_progress_at = self._start_time
         self._stall_alerted = False
         self._gpu_seconds = 0.0
-        self._stop_event.clear()
 
         await self._safe_notify(self.notifier.batch_started, self._total)
 
