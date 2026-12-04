@@ -169,7 +169,7 @@ Highlights:
 | `COMFYUI_HOST` / `COMFYUI_ALLOW_NONLOOPBACK_HOST` | ComfyUI's bind address (default `127.0.0.1` — it has no auth of its own) and the loud, explicit opt-in required to bind wider. |
 | `DEADMAN_HARD_CEILING_MIN` | Layer 1's fixed shutdown ceiling from boot (default 660min / 11h). |
 | `DEADMAN_HEARTBEAT_STALE_MIN` | Layer 2's staleness threshold (default 20min). |
-| `DEADMAN_PROVIDER` | `runpod` \| `lambda` \| `vast` \| `none` — which cloud API layer 2 calls to terminate the instance. |
+| `DEADMAN_PROVIDER` | `runpod` \| `lambda` \| `none` — which cloud API layer 2 calls to terminate the instance. |
 | `SYNC_BACKEND` / `SYNC_DEST` | `rclone` or `s3`, and the remote destination outputs stream to. |
 | `SYNC_LOCK_FILE` | Off-box sync's lock file — under the service user's own state dir, not `/tmp`. |
 
@@ -190,8 +190,8 @@ Being honest about these matters more than sounding finished:
   deliberate, re-validated decision rather than an accidental one. Re-check
   both issues before ever bumping the pin.
 - **The dead-man's switch's provider-termination calls are unfilled
-  skeletons.** `ops/deadman.sh`'s `runpod_terminate` / `lambda_terminate` /
-  `vast_terminate` read the right environment variables and log clearly
+  skeletons.** `ops/deadman.sh`'s `runpod_terminate` / `lambda_terminate`
+  read the right environment variables and log clearly
   when they're not configured, but the actual API calls are left as
   `TODO`s rather than guessed endpoints — a wrong guess against a
   bill-generating API is worse than an honest gap. Until an operator fills

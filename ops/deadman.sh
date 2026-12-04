@@ -127,7 +127,7 @@ DEADMAN_STARTUP_GRACE_MIN="${DEADMAN_STARTUP_GRACE_MIN:-15}"
 DEADMAN_BOOT_MARKER_FILE="${DEADMAN_BOOT_MARKER_FILE:-/run/comfy-controller/deadman-boot-seen}"
 
 # Cloud provider for layer 2's API-based termination. One of:
-# runpod | lambda | vast | none
+# runpod | lambda | none
 DEADMAN_PROVIDER="${DEADMAN_PROVIDER:-none}"
 
 DEADMAN_LOG_FILE="${DEADMAN_LOG_FILE:-/var/log/comfy-controller/deadman.log}"
@@ -327,10 +327,6 @@ terminate_instance() {
             if lambda_terminate; then provider_terminated=1
             else log "lambda_terminate failed or not configured -- falling back to local shutdown"; fi
             ;;
-        vast)
-            if vast_terminate; then provider_terminated=1
-            else log "vast_terminate failed or not configured -- falling back to local shutdown"; fi
-            ;;
         none)   log "DEADMAN_PROVIDER=none -- no provider API configured, going straight to local shutdown" ;;
         *)      log "unknown DEADMAN_PROVIDER=${DEADMAN_PROVIDER} -- falling back to local shutdown" ;;
     esac
@@ -507,25 +503,6 @@ lambda_terminate() {
             return 1
             ;;
     esac
-}
-
-vast_terminate() {
-    # Best-effort skeleton -- verify against Vast.ai's *current* API docs
-    # before relying on this in production.
-    #
-    # TODO(operator): fill in / verify:
-    #   1. VAST_API_KEY     (env var, read below)
-    #   2. VAST_INSTANCE_ID (env var, read below)
-    #   3. The exact current endpoint + method for "destroy this instance"
-    #      from Vast.ai's own API reference.
-    if [ -z "${VAST_API_KEY:-}" ] || [ -z "${VAST_INSTANCE_ID:-}" ]; then
-        log "VAST_API_KEY / VAST_INSTANCE_ID not set -- required for DEADMAN_PROVIDER=vast"
-        return 1
-    fi
-
-    log "TODO: Vast.ai terminate API call is not filled in -- see vast_terminate() in this file."
-    log "      Instance ${VAST_INSTANCE_ID} was NOT terminated via the Vast API."
-    return 1
 }
 
 # --------------------------------------------------------------------------
