@@ -358,7 +358,13 @@ class BatchRunner:
         self._stop_event.clear()
         start = getattr(self.supervisor, "start", None)
         if start is not None:
-            await start()  # launch our ComfyUI (if we own it) and wait until it answers
+            try:
+                await start()  # launch our ComfyUI (if we own it) and wait until it answers
+            except Exception as exc:  # noqa: BLE001
+                # Halt, alerted (exit 3): a crash would make systemd retry this all night.
+                log.exception("comfyui_start_failed")
+                await self._safe_notify(self.notifier.alert, "ComfyUI did not start", f"{type(exc).__name__}: {exc}")
+                return False
         if assets:
             await self.store.load_batch(assets)
 

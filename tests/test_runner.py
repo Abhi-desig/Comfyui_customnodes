@@ -568,6 +568,23 @@ async def test_failed_relaunch_stops_the_run_with_an_alert(tmp_path):
     assert alerts.titles == ["ComfyUI supervisor holding"]
 
 
+async def test_comfyui_that_does_not_start_halts_the_run_with_an_alert(tmp_path):
+    """Review: a failed start raised out of run() (exit 1), so systemd retried
+    it all night with no alert. It is now an alerted halt (exit 3)."""
+    class _DeadComfy(_ScriptedComfy):
+        async def is_responding(self) -> bool:
+            return False
+
+    sup = HealthSupervisor(_DeadComfy(lambda *_: None), launch_argv=[sys.executable, "-c", "raise SystemExit(1)"])
+    alerts = _Alerts()
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=sup, notifier=alerts,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=None),
+    )
+    assert await asyncio.wait_for(runner.run(), timeout=10.0) is False
+    assert alerts.titles == ["ComfyUI did not start"]
+
+
 async def test_hold_ends_a_wait_in_progress_and_hands_the_claim_back(tmp_path):
     """Review: a worker inside await_outcome used to sit out the full timeout
     after a hold, long enough for the heartbeat to go stale and the dead-man's
