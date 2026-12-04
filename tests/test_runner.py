@@ -171,6 +171,29 @@ async def test_missing_file_permanent_immediately(tmp_path):
         await _teardown_comfy(fc, comfy)
 
 
+# ---------------------------------------------------- rejected graph -> permanent
+
+
+async def test_graph_rejected_by_comfyui_is_permanent_with_no_retry(tmp_path):
+    """M1: ComfyUI's HTTP 400 for an unknown node type used to surface as an
+    UNKNOWN error and burn a retry on a graph that can never run."""
+    wf = tmp_path / "bad.json"
+    wf.write_text(json.dumps({
+        "1": {"class_type": "NoSuchNode", "inputs": {}},
+        "9": {"class_type": "SaveImage", "inputs": {}},
+    }))
+    fc, comfy = await _make_comfy_pair()
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=str(wf))]), timeout=30.0)
+        rec = read_all_records(store)[0]
+        assert rec.state is AssetState.PERMANENT_ERROR
+        assert rec.attempt == 1
+    finally:
+        await store.close()
+        await _teardown_comfy(fc, comfy)
+
+
 # ---------------------------------------------------------------- OOM -> retry
 
 

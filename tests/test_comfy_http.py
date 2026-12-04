@@ -13,6 +13,7 @@ from aiohttp import web
 
 from comfy_controller.adapters.comfy_http import (
     ComfyHTTP,
+    ComfyValidationError,
     QueueEntry,
     _parse_queue_entries,
     graph_hash,
@@ -193,6 +194,52 @@ async def test_node_error_populates_execution_error(fake_comfy):
         assert outcome.error.exception_message == "node blew up"
     finally:
         await comfy.close()
+
+
+# ------------------------------------------------------------- rejected graphs
+
+
+@pytest.mark.parametrize(
+    ("graph", "kind"),
+    [
+        ({"1": {"class_type": "NoSuchNode", "inputs": {}}, "9": SAMPLE_GRAPH["9"]}, "missing_node_type"),
+        ({"1": SAMPLE_GRAPH["1"]}, "prompt_no_outputs"),
+        (SAMPLE_GRAPH, "prompt_outputs_failed_validation"),
+    ],
+)
+async def test_http_400_rejection_raises_validation_error(fake_comfy, comfy: ComfyHTTP, graph, kind):
+    """M1: real ComfyUI answers a bad graph with HTTP 400 (node_errors empty
+    for the first two kinds); that must be a validation error, not UNKNOWN."""
+    fc, _ = fake_comfy
+    fc.state.reject_node_errors = {"3": {"errors": [{"type": "value_not_in_list"}]}}
+    with pytest.raises(ComfyValidationError, match=kind):
+        await comfy.submit(graph, job_key="bad")
+    assert fc.state.submitted_count == 0
+
+
+async def test_200_with_node_errors_deletes_the_queued_prompt_and_raises():
+    """M1: a 200 can still carry node_errors -- the prompt was queued with
+    some outputs dropped. It must be taken back out of the queue."""
+    fc = FakeComfy()
+    original = fc._post_prompt
+
+    async def drops_an_output(request: web.Request) -> web.Response:
+        body = json.loads((await original(request)).body)
+        body["node_errors"] = {"9": {"errors": [{"type": "required_input_missing"}]}}
+        return web.json_response(body)
+
+    fc._post_prompt = drops_an_output  # type: ignore[method-assign]
+    base_url = await fc.start()
+    fc._worker.cancel()  # keep the job pending so the delete is visible
+    comfy = ComfyHTTP(base_url)
+    try:
+        with pytest.raises(ComfyValidationError):
+            await comfy.submit(SAMPLE_GRAPH, job_key="partial")
+        assert fc.state.submitted_count == 1
+        assert fc._queue == []
+    finally:
+        await comfy.close()
+        await fc.stop()
 
 
 # ------------------------------------------------------------------- queue depth

@@ -34,9 +34,9 @@ from ..models import ExecutionError, JobOutcome
 
 
 class ComfyValidationError(RuntimeError):
-    """POST /prompt was accepted (HTTP 200) but ComfyUI rejected the graph
-    itself — `node_errors` was non-empty. Not a transient failure; retrying
-    the same graph will not help."""
+    """ComfyUI rejected the graph itself: POST /prompt answered HTTP 400, or
+    200 with non-empty `node_errors` (queued minus some outputs). Not a
+    transient failure; retrying the same graph will not help."""
 
 
 # ---------------------------------------------------------------- pure helpers
@@ -277,6 +277,17 @@ class ComfyHTTP:
                 return await resp.json()
             return None
 
+    @stamina.retry(on=_is_transient_http_error, attempts=4, wait_initial=0.2, wait_max=2.0, timeout=10)
+    async def _post_prompt(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session = await self._ensure_session()
+        async with session.post(
+            f"{self.base_url}/prompt", json=payload, timeout=aiohttp.ClientTimeout(total=10)
+        ) as resp:
+            if resp.status == 400:  # ComfyUI refused the graph; the body says why
+                raise ComfyValidationError(f"ComfyUI rejected the graph: {await resp.text()}")
+            resp.raise_for_status()
+            return await resp.json()
+
     # ------------------------------------------------------------- ComfyPort
 
     async def submit(self, graph: dict[str, Any], job_key: str, front: bool = False) -> str:
@@ -289,13 +300,15 @@ class ComfyHTTP:
         await self._wait_connected()  # avoid racing our own execution_start
 
         payload = {"client_id": self.client_id, "prompt": patched, "front": front}
-        data = await self._post_json("/prompt", payload)
-        assert data is not None
+        data = await self._post_prompt(payload)
+        prompt_id = str(data["prompt_id"])
         node_errors = data.get("node_errors") or {}
         if node_errors:
-            raise ComfyValidationError(f"ComfyUI rejected the graph: {node_errors}")
+            # Queued with some outputs dropped: take it back out, it is not the job we asked for.
+            with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+                await self._post_json("/queue", {"delete": [prompt_id]})
+            raise ComfyValidationError(f"ComfyUI rejected part of the graph: {node_errors}")
 
-        prompt_id = str(data["prompt_id"])
         self._in_flight.add(prompt_id)
         return prompt_id
 
