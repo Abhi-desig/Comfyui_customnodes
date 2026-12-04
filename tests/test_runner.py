@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import pytest
 
+from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.sqlite_store import SQLiteStore
 from comfy_controller.adapters.comfy_http import ComfyHTTP
 from comfy_controller.core.policy import CircuitBreaker
@@ -27,6 +28,7 @@ from comfy_controller.models import (
     ErrorClass,
     ExecutionError,
     FixProposal,
+    HealthVerdict,
     JobOutcome,
 )
 from comfy_controller.runner import BatchRunner, BudgetLimits, RunnerConfig, read_all_records
@@ -564,6 +566,38 @@ async def test_failed_relaunch_stops_the_run_with_an_alert(tmp_path):
     await sup.aclose()
     assert sup.held and runner._stop_event.is_set()
     assert alerts.titles == ["ComfyUI supervisor holding"]
+
+
+async def test_hold_ends_a_wait_in_progress_and_hands_the_claim_back(tmp_path):
+    """Review: a worker inside await_outcome used to sit out the full timeout
+    after a hold, long enough for the heartbeat to go stale and the dead-man's
+    switch to kill the box before the final sync."""
+    class _Hung(_ScriptedComfy):
+        async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+            await asyncio.sleep(timeout)  # ComfyUI is dead: nothing ever arrives
+            raise asyncio.TimeoutError
+
+    class _HoldsAtOnce:
+        restart_count = 0
+        held = False
+
+        async def tick(self):
+            self.held = True  # as after a failed relaunch
+            return HealthVerdict.DEAD
+
+    store = SQLiteStore(tmp_path / "s.db")
+    runner = BatchRunner(
+        comfy=_Hung(lambda *_: None), store=store, judge=FakeJudge(), supervisor=_HoldsAtOnce(),
+        notifier=ConsoleNotifier(),
+        config=RunnerConfig(heartbeat_file=None, tick_interval_s=0.05, await_outcome_timeout_s=30.0, concurrency=1),
+    )
+    try:
+        t0 = time.monotonic()
+        assert await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path))]), 10) is False
+        assert time.monotonic() - t0 < 5.0
+        assert read_all_records(store)[0].state is AssetState.RETRY_WAIT
+    finally:
+        await store.close()
 
 
 async def test_supervisor_task_crash_alerts_and_stops_the_run():

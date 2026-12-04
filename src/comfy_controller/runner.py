@@ -581,7 +581,9 @@ class BatchRunner:
                 return
 
             await self.store.record_submission(asset.id, prompt_id)
-            outcome = await self._await_outcome(prompt_id)
+            outcome = await self._await_outcome(asset, prompt_id)
+            if outcome is None:  # run stopped; claim handed back
+                return
             async with self._stats_lock:
                 self._gpu_seconds += self._clock() - t0
             # Checkpoint: the submit/poll round-trip just completed, so this
@@ -628,17 +630,34 @@ class BatchRunner:
             fix = verdict.fix
             qc_round += 1
 
-    async def _await_outcome(self, prompt_id: str) -> JobOutcome:
+    async def _await_outcome(self, asset: Asset, prompt_id: str) -> JobOutcome | None:
         """A timeout becomes a TEMPORARY failure, after making sure the job can
         no longer run (interrupted if running, dropped if queued), so a retry
-        never runs it twice."""
+        never runs it twice.
+
+        A stop (SIGTERM, a supervisor hold or crash) ends the wait at once:
+        the job is stopped, the claim handed back, and None returned. Waiting
+        out the timeout instead would let the heartbeat go stale and the
+        dead-man's switch kill the box before the final sync.
+        """
+        wait = asyncio.ensure_future(
+            self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
+        )
+        stop = asyncio.ensure_future(self._stop_event.wait())
         try:
-            return await self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
+            await asyncio.wait({wait, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            if not wait.done():
+                wait.cancel()
+        if not wait.done() or wait.cancelled():
+            await self._stop_job(prompt_id)
+            await self._yield_claim_for_halt(asset, "stop requested", where="await_outcome", detail=prompt_id)
+            return None
+        try:
+            return wait.result()
         except asyncio.TimeoutError:
-            try:
-                await self.comfy.interrupt(prompt_id)
-            except Exception:  # noqa: BLE001 - best effort; the retry goes ahead either way
-                log.warning("interrupt_after_timeout_failed", prompt_id=prompt_id, exc_info=True)
+            await self._stop_job(prompt_id)
             return JobOutcome(
                 prompt_id=prompt_id,
                 succeeded=False,
@@ -646,6 +665,13 @@ class BatchRunner:
                     prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
                 ),
             )
+
+    async def _stop_job(self, prompt_id: str) -> None:
+        try:
+            # Bounded: ComfyUI may be the thing that is down.
+            await asyncio.wait_for(self.comfy.interrupt(prompt_id), timeout=5.0)
+        except Exception:  # noqa: BLE001 - best effort; a retry or the next run goes ahead either way
+            log.warning("interrupt_failed", prompt_id=prompt_id, exc_info=True)
 
     async def _handle_execution_failure(self, record: AssetRecord, outcome: JobOutcome, partition: str) -> None:
         asset = record.asset
@@ -839,7 +865,8 @@ class BatchRunner:
 
         async def generate_frame(i: int) -> bool:
             """Returns True on success; on a hard execution failure, finalises
-            the whole sequence's terminal state and returns False."""
+            the whole sequence's terminal state and returns False (also False
+            when the run was stopped and the claim handed back)."""
             job_key = f"{record.job_key}_f{i}_{attempt_counts.get(i, 0)}"
             seed = (asset.seed or 0) + i
             fix = FixProposal(action="none")
@@ -870,7 +897,9 @@ class BatchRunner:
                 return await handle_frame_failure(i, error)
 
             await self.store.record_submission(asset.id, prompt_id)
-            outcome = await self._await_outcome(prompt_id)
+            outcome = await self._await_outcome(asset, prompt_id)
+            if outcome is None:  # run stopped; claim handed back
+                return False
             # Same checkpoint as _process_single: one frame's submit/poll
             # round-trip just completed, so this worker is still alive even
             # mid-sequence. See _maybe_touch_heartbeat.
