@@ -104,6 +104,7 @@ sudoedit /etc/comfy-controller/comfy.env /etc/comfy-controller/deadman.env /etc/
 # 3. Check the box before you trust it with a night. The controller starts
 #    ComfyUI itself during a run, so for preflight start it by hand, then stop it.
 sudo -u comfy bash -c 'set -a; . /etc/comfy-controller/comfy.env; exec ops/launch_comfyui.sh' &
+until curl -sf http://127.0.0.1:8188/system_stats >/dev/null; do sleep 2; done   # clone + guard check: up to minutes
 comfyctl preflight --config /etc/comfy-controller/controller.yaml --manifest /etc/comfy-controller/manifest.yaml
 kill %1
 
