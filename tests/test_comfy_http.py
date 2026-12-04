@@ -288,6 +288,27 @@ async def test_lost_request_is_resubmitted_once_with_the_same_id():
         await fc.stop()
 
 
+async def test_comfyui_that_ignores_our_prompt_id_is_a_clear_error():
+    """Review: an old ComfyUI picks its own id; without this every job would
+    later look lost instead of failing once with the reason."""
+    fc = FakeComfy()
+    original = fc._post_prompt
+
+    async def own_id(request: web.Request) -> web.Response:
+        body = json.loads((await original(request)).body)
+        body["prompt_id"] = "server-made-id"
+        return web.json_response(body)
+
+    fc._post_prompt = own_id  # type: ignore[method-assign]
+    comfy = ComfyHTTP(await fc.start())
+    try:
+        with pytest.raises(RuntimeError, match="ignored our prompt_id"):
+            await comfy.submit(SAMPLE_GRAPH, job_key="old-comfyui")
+    finally:
+        await comfy.close()
+        await fc.stop()
+
+
 # ------------------------------------------------------------------- queue ids
 
 
