@@ -82,7 +82,7 @@ async def test_slow_job_stays_healthy_or_busy_and_is_never_restarted():
 
     sup.restart = spy_restart  # type: ignore[method-assign]
     try:
-        await client.submit({}, "slow-job", front=False)
+        await client.submit({"9": {"class_type": "SaveImage", "inputs": {}}}, "slow-job", front=False)
         verdicts = []
         deadline = time.monotonic() + 0.6
         while time.monotonic() < deadline:

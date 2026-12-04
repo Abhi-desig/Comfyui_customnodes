@@ -3,7 +3,7 @@
 Two test doubles live here that the individual chaos scenarios build on:
 
 * `RoutingComfy` -- a `ComfyPort` that scripts a deterministic, per-asset
-  outcome for any graph carrying a `__chaos_id__` marker (baked into that
+  outcome for any graph carrying a `chaos_id` marker in node 9's _meta (baked into that
   asset's own workflow JSON by `tagged_workflow()`), while transparently
   forwarding anything else -- in practice, only `HealthSupervisor`'s own
   untagged canary graph -- to a real `FakeComfy` + `ComfyHTTP` pair. This is
@@ -71,7 +71,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def tagged_workflow(tmp_path: Path, chaos_id: str, *, name: str | None = None) -> str:
     """A minimal API-format graph, distinguishable to `RoutingComfy` by its
-    `__chaos_id__` marker. Several `Asset`s may point at the *same* file
+    `chaos_id` marker. Several `Asset`s may point at the *same* file
     (e.g. every asset in one circuit-breaker partition) when their scripted
     behaviour is identical and asset-agnostic; give assets that need their
     own independently-tracked attempt counter (e.g. "fail once, then
@@ -79,8 +79,9 @@ def tagged_workflow(tmp_path: Path, chaos_id: str, *, name: str | None = None) -
     """
     graph: dict[str, Any] = {
         "1": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 20, "denoise": 1.0}},
-        "9": {"class_type": "SaveImage", "inputs": {}},
-        "__chaos_id__": chaos_id,
+        # The marker lives in a node's _meta: real ComfyUI rejects a top-level
+        # key that isn't a node.
+        "9": {"class_type": "SaveImage", "inputs": {}, "_meta": {"chaos_id": chaos_id}},
     }
     path = tmp_path / (name or f"wf_{chaos_id}.json")
     path.write_text(json.dumps(graph))
@@ -159,7 +160,7 @@ class RoutingComfy:
 
     @staticmethod
     def _chaos_id(graph: dict[str, Any]) -> str | None:
-        value = graph.get("__chaos_id__")
+        value = graph.get("9", {}).get("_meta", {}).get("chaos_id")
         return value if isinstance(value, str) else None
 
     async def submit(self, graph: dict[str, Any], job_key: str, front: bool = False) -> str:

@@ -2,6 +2,8 @@ import pytest
 from comfy_controller.models import Asset, AssetState, QCVerdict, CheckResult
 from comfy_controller.testing.fake_comfy import FakeComfy, FakeComfyState, Fault
 
+_GRAPH = {"9": {"class_type": "SaveImage", "inputs": {}}}
+
 
 def test_terminal_states():
     assert AssetState.SAVED.is_terminal
@@ -28,7 +30,7 @@ async def test_fake_comfy_happy_path():
         import aiohttp
         async with aiohttp.ClientSession() as s:
             async with s.ws_connect(f"{base}/ws?clientId=c1") as ws:
-                await s.post(f"{base}/prompt", json={"client_id": "c1", "prompt": {}})
+                await s.post(f"{base}/prompt", json={"client_id": "c1", "prompt": _GRAPH})
                 seen = []
                 while "execution_success" not in seen:
                     msg = await ws.receive_json(timeout=5)
@@ -44,7 +46,7 @@ async def test_fake_comfy_zombie_accepts_but_never_runs():
     try:
         import aiohttp, asyncio
         async with aiohttp.ClientSession() as s:
-            r = await s.post(f"{base}/prompt", json={"client_id": "c1", "prompt": {}})
+            r = await s.post(f"{base}/prompt", json={"client_id": "c1", "prompt": _GRAPH})
             assert r.status == 200                      # HTTP still fine
             assert (await s.get(f"{base}/system_stats")).status == 200   # still 200!
             await asyncio.sleep(0.3)

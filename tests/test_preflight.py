@@ -831,18 +831,13 @@ async def test_run_quick_end_to_end_full_pipeline(tmp_path):
         text = out.getvalue()
         assert "guard_patch" in text
         assert "launch_flags" in text
-        # FakeComfy (testing/fake_comfy.py) doesn't implement /object_info --
-        # it's a real ComfyUI endpoint this fake test double never needed
-        # until now -- so models_nodes legitimately FAILs here; that's a
-        # property of the test double, not a bug in the check. output_roundtrip
-        # doesn't depend on /object_info and still passes.
-        assert "models_nodes" in text
-        assert "[FAIL]  models_nodes" in text
+        # The fake serves /object_info like real ComfyUI, so the graph's node types are found.
+        assert "[  OK]  models_nodes" in text
         assert "[  OK]  output_roundtrip" in text
         # --quick: no paid/e2e check should have run.
         assert "[SKIP]  anthropic_judge" in text
         assert "[SKIP]  end_to_end" in text
-        assert code == 1  # blocked on models_nodes, exactly as it should be
+        assert code == 0
     finally:
         await fc.stop()
 
