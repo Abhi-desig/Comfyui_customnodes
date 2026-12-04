@@ -455,6 +455,8 @@ class ComfyHTTP:
     async def interrupt(self, prompt_id: str | None = None) -> None:
         payload = {"prompt_id": prompt_id} if prompt_id else None
         await self._post_json("/interrupt", payload)
+        if prompt_id:  # /interrupt only stops it while running; a queued one must be deleted
+            await self._post_json("/queue", {"delete": [prompt_id]})
 
     # --------------------------------------------------------------- ws loop
 

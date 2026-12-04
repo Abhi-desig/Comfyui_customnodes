@@ -55,7 +55,10 @@ class ComfyPort(Protocol):
         """POST /free. Sets flags consumed *between* jobs; not synchronous."""
         ...
 
-    async def interrupt(self, prompt_id: str | None = None) -> None: ...
+    async def interrupt(self, prompt_id: str | None = None) -> None:
+        """With a prompt_id: make sure that prompt does not run -- stop it if
+        running, remove it if still queued. Without: stop whatever runs."""
+        ...
 
 
 @runtime_checkable

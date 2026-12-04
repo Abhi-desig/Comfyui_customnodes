@@ -413,6 +413,31 @@ class _ScriptedComfy:
         return None
 
 
+async def test_sequence_frame_that_times_out_once_is_stopped_retried_and_saved(tmp_path):
+    """M3: the sequence path let the wait timeout escape, which parked the
+    whole sequence. It now retries the frame, after stopping the stale job."""
+    interrupted: list[str | None] = []
+
+    class _FrameTwoTimesOut(_ScriptedComfy):
+        async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+            if prompt_id == "p2":
+                raise asyncio.TimeoutError
+            return await super().await_outcome(prompt_id, timeout)
+
+        async def interrupt(self, prompt_id: str | None = None) -> None:
+            interrupted.append(prompt_id)
+
+    comfy = _FrameTwoTimesOut(lambda pid, _g: JobOutcome(prompt_id=pid, succeeded=True, output_paths=[f"{pid}.png"]))
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=3)
+    try:
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert read_all_records(store)[0].state is AssetState.SAVED
+        assert interrupted == ["p2"]
+    finally:
+        await store.close()
+
+
 async def test_breaker_opens_on_one_partition_other_partitions_keep_running(tmp_path):
     wf_a = _workflow_json(tmp_path, "wfA.json", tag="wfA")
     wf_b = _workflow_json(tmp_path, "wfB.json", tag="wfB")

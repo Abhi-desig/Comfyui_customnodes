@@ -581,16 +581,7 @@ class BatchRunner:
                 return
 
             await self.store.record_submission(asset.id, prompt_id)
-            try:
-                outcome = await self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
-            except asyncio.TimeoutError:
-                outcome = JobOutcome(
-                    prompt_id=prompt_id,
-                    succeeded=False,
-                    error=ExecutionError(
-                        prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
-                    ),
-                )
+            outcome = await self._await_outcome(prompt_id)
             async with self._stats_lock:
                 self._gpu_seconds += self._clock() - t0
             # Checkpoint: the submit/poll round-trip just completed, so this
@@ -636,6 +627,25 @@ class BatchRunner:
 
             fix = verdict.fix
             qc_round += 1
+
+    async def _await_outcome(self, prompt_id: str) -> JobOutcome:
+        """A timeout becomes a TEMPORARY failure, after making sure the job can
+        no longer run (interrupted if running, dropped if queued), so a retry
+        never runs it twice."""
+        try:
+            return await self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
+        except asyncio.TimeoutError:
+            try:
+                await self.comfy.interrupt(prompt_id)
+            except Exception:  # noqa: BLE001 - best effort; the retry goes ahead either way
+                log.warning("interrupt_after_timeout_failed", prompt_id=prompt_id, exc_info=True)
+            return JobOutcome(
+                prompt_id=prompt_id,
+                succeeded=False,
+                error=ExecutionError(
+                    prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
+                ),
+            )
 
     async def _handle_execution_failure(self, record: AssetRecord, outcome: JobOutcome, partition: str) -> None:
         asset = record.asset
@@ -860,7 +870,7 @@ class BatchRunner:
                 return await handle_frame_failure(i, error)
 
             await self.store.record_submission(asset.id, prompt_id)
-            outcome = await self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
+            outcome = await self._await_outcome(prompt_id)
             # Same checkpoint as _process_single: one frame's submit/poll
             # round-trip just completed, so this worker is still alive even
             # mid-sequence. See _maybe_touch_heartbeat.

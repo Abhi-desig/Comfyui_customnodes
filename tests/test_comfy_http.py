@@ -426,12 +426,15 @@ async def test_free_posts_flags(fake_comfy):
         await comfy.close()
 
 
-async def test_interrupt_posts_prompt_id(fake_comfy):
+async def test_interrupt_posts_prompt_id_and_drops_it_from_the_queue(fake_comfy):
     fc, base_url = fake_comfy
+    fc._worker.cancel()  # keep it pending: /interrupt alone would leave it to run later
     comfy = ComfyHTTP(base_url)
     try:
-        await comfy.interrupt("some-prompt-id")
-        assert fc.state.interrupted[-1] == "some-prompt-id"
+        prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="timed-out")
+        await comfy.interrupt(prompt_id)
+        assert fc.state.interrupted[-1] == prompt_id
+        assert fc._queue == []
         await comfy.interrupt()
         assert fc.state.interrupted[-1] == "*"
     finally:
