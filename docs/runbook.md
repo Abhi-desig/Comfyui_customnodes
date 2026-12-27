@@ -115,7 +115,7 @@ sudo sqlite3 -header -column "$DB" "SELECT id, state, crash_count FROM assets WH
 # Attempts and successes by workflow, as in the morning report
 sudo sqlite3 -header -column "$DB" "
   SELECT json_extract(asset_json, '\$.workflow') AS workflow,
-         SUM(MAX(attempt, 1)) AS attempts,
+         SUM(attempt) AS attempts,
          SUM(state = 'saved') AS successes
   FROM assets GROUP BY workflow;"
 
