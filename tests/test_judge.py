@@ -933,3 +933,24 @@ def _pin(requests: list[dict[str, Any]]) -> str:
         assert r["messages"][0]["content"][0].pop("source")["type"] == "base64"
         assert r["output_config"].pop("format")["type"] == "json_schema"
     return hashlib.sha256(json.dumps(requests, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def test_an_unread_cache_is_reported_once_per_model(logs: list[Any]) -> None:
+    config = RubricConfig.from_yaml(Path(__file__).resolve().parents[1] / "config" / "rubric.yaml")
+    tracker = CostTracker(config.pricing)
+
+    def record(model: str, *, read: int, written: int, calls: int) -> None:
+        for _ in range(calls):
+            tracker.record(model, _FakeUsage(cache_read_input_tokens=read, cache_creation_input_tokens=written))
+
+    record(TOP, read=0, written=600, calls=12)  # side by side at the start: normal
+    record(TOP, read=600, written=0, calls=1)
+    record(TOP, read=0, written=600, calls=100)  # after an hour's pause, say
+    record(CHEAP, read=0, written=0, calls=100)  # too short for this model
+    record("claude-opus-5-5", read=0, written=600, calls=100)  # written every time, never read
+
+    events = [(log["log_level"], log["event"], log["model"]) for log in logs if log["event"] != "judge.usage"]
+    assert events == [
+        ("info", "judge.prompt_too_short_to_cache", CHEAP),
+        ("warning", "judge.cache_read_zero", "claude-opus-5-5"),
+    ]
