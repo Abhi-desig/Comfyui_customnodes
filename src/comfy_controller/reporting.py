@@ -138,16 +138,25 @@ def build_todo(report: MorningReport) -> list[str]:
     """Short actionable to-do list a human reviewer skims first."""
     todo: list[str] = []
     if report.awaiting_approval:
-        todo.append(f"Approve or reject {len(report.awaiting_approval)} asset(s) awaiting review.")
+        todo.append(
+            f"Look at {len(report.awaiting_approval)} asset(s) awaiting approval: `comfyctl accept ID` keeps the "
+            "image, `comfyctl regenerate ID` makes it again."
+        )
     if report.judge_unavailable:
         todo.append(
-            f"Re-run the judge on {len(report.judge_unavailable)} asset(s) it could not evaluate "
-            "(infra issue, not a quality failure)."
+            f"{len(report.judge_unavailable)} asset(s) were never judged (infra issue, not a quality failure): "
+            "fix the judge, then `comfyctl regenerate ID`."
         )
     if report.permanent_errors:
-        todo.append(f"Investigate {len(report.permanent_errors)} permanent error(s) before the next batch.")
+        todo.append(
+            f"Investigate {len(report.permanent_errors)} permanent error(s) before the next batch, then "
+            "`comfyctl regenerate ID`."
+        )
     if report.skipped_for_review:
-        todo.append(f"Review {len(report.skipped_for_review)} asset(s) the judge flagged for manual review.")
+        todo.append(
+            f"Look at {len(report.skipped_for_review)} asset(s) that failed or crashed: `comfyctl regenerate ID`, "
+            "or `comfyctl accept ID` if there is an image and it is good after all."
+        )
     if not todo:
         todo.append("Nothing needs attention -- all assets completed cleanly.")
     return todo

@@ -1,4 +1,4 @@
-"""argparse CLI: run / resume / status / approve / report.
+"""argparse CLI: run / resume / status / accept / regenerate / report / preflight / plan.
 
 `resume` is deliberately not a separate code path: startup reconciliation in
 `BatchRunner.run()` is what makes "run again against an existing DB" safe, so
@@ -18,6 +18,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ import structlog
 from .adapters.comfy_http import ComfyHTTP
 from .adapters.console_notifier import ConsoleNotifier
 from .adapters.slack_notifier import SlackNotifier
-from .adapters.sqlite_store import SQLiteStore
+from .adapters.sqlite_store import ReviewRefused, SQLiteStore
 from .config import AppConfig, ConfigError
 from .core.policy import CircuitBreaker, RetryPolicy
 from .core.sequence import SequenceRepairPlanner
@@ -358,31 +359,26 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return exit_code(plan)
 
 
-def cmd_approve(args: argparse.Namespace) -> int:
-    """Approve an asset (typically PARKED_APPROVAL) for regeneration.
+def cmd_regenerate(args: argparse.Namespace) -> int:
+    """Make a rejected image again. `approve` is the old name for this."""
+    _review(args, SQLiteStore.requeue_for_regeneration)
+    print(f"{args.asset_id} will be regenerated (PENDING). Run `comfyctl resume` to start.")
+    return 0
 
-    This does NOT mark the asset SAVED. The design intent -- and what a human
-    reviewer actually wants out of "approve" -- is "go make this one again",
-    not "the rejected output I'm looking at is secretly fine after all": the
-    judge already looked at what's on disk and it isn't SAVED, so promoting
-    it to SAVED unchanged would just be overriding the judge with no new
-    information. `requeue_for_regeneration` resets the row to a fresh,
-    immediately-claimable PENDING state (attempt/crash_count included), so
-    `comfyctl approve X && comfyctl resume` genuinely runs X again.
-    """
-    cfg = AppConfig.load(args.config)
-    store = SQLiteStore(cfg.db_path)
+
+def cmd_accept(args: argparse.Namespace) -> int:
+    """Keep the image the judge did not pass: a person says it is good."""
+    _review(args, SQLiteStore.accept)
+    print(f"{args.asset_id} accepted (SAVED).")
+    return 0
+
+
+def _review(args: argparse.Namespace, decide: Callable[[SQLiteStore, str], Awaitable[None]]) -> None:
+    store = SQLiteStore(AppConfig.load(args.config).db_path)
     try:
-        records = {r.asset.id: r for r in read_all_records(store)}
-        rec = records.get(args.asset_id)
-        if rec is None:
-            print(f"Unknown asset id: {args.asset_id!r}", file=sys.stderr)
-            return 1
-        asyncio.run(store.requeue_for_regeneration(args.asset_id))
+        asyncio.run(decide(store, args.asset_id))
     finally:
         asyncio.run(store.close())
-    print(f"Approved {args.asset_id} -> requeued for regeneration (PENDING). Run `comfyctl resume` to regenerate it.")
-    return 0
 
 
 # ------------------------------------------------------------------------ argparse
@@ -406,12 +402,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--config", required=True)
     p_status.set_defaults(func=cmd_status)
 
-    p_approve = sub.add_parser(
-        "approve", help="Approve an asset (e.g. PARKED_APPROVAL) for regeneration; run `resume` afterwards."
+    p_regenerate = sub.add_parser(
+        "regenerate", aliases=["approve"],
+        help="Make an asset that waits for a person again; run `resume` afterwards.",
     )
-    p_approve.add_argument("--config", required=True)
-    p_approve.add_argument("asset_id")
-    p_approve.set_defaults(func=cmd_approve)
+    p_regenerate.add_argument("--config", required=True)
+    p_regenerate.add_argument("asset_id")
+    p_regenerate.set_defaults(func=cmd_regenerate)
+
+    p_accept = sub.add_parser("accept", help="Mark an image the judge did not pass as good (SAVED).")
+    p_accept.add_argument("--config", required=True)
+    p_accept.add_argument("asset_id")
+    p_accept.set_defaults(func=cmd_accept)
 
     p_report = sub.add_parser("report", help="Print the morning report for the current DB.")
     p_report.add_argument("--config", required=True)
@@ -471,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ConfigError, ManifestError, PlanError) as exc:
+    except (ConfigError, ManifestError, PlanError, ReviewRefused) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

@@ -288,7 +288,6 @@ def test_cli_approve_requeues_for_regeneration_not_saved(tmp_path, capsys):
     rc = main(["approve", "--config", str(cfg_path), "a0"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "Approved a0" in out
     assert "regenerat" in out.lower()
 
     store = SQLiteStore(db_path)
@@ -350,9 +349,8 @@ async def test_cli_approve_then_resume_actually_regenerates(tmp_path, monkeypatc
         )
         await store.close()
 
-        # NOT `main(["approve", ...])` here: `cmd_approve` drives its own
-        # top-level `asyncio.run()` (see `cmd_approve`'s docstring / the CLI
-        # sync test above, which covers that path), which cannot nest inside
+        # NOT `main(["approve", ...])` here: that drives its own top-level
+        # `asyncio.run()` (the CLI sync test above covers it), which cannot nest inside
         # the event loop this async test itself needs to keep FakeComfy's
         # server alive -- same reasoning as `test_cli_run_end_to_end_then_
         # resume`'s own docstring for calling `_run_batch` directly.
@@ -372,6 +370,25 @@ async def test_cli_approve_then_resume_actually_regenerates(tmp_path, monkeypatc
         assert records["a0"].output_paths != ["stale_out.png"]
     finally:
         await fc.stop()
+
+
+def test_cli_accept_keeps_the_image_and_a_refusal_names_the_state(tmp_path, capsys):
+    import asyncio
+
+    db_path = tmp_path / "s.db"
+    _seeded_store(db_path)
+    cfg_path = str(_write_yaml(tmp_path / "cfg.yaml", {"judge_backend": "fake", "db_path": str(db_path)}))
+
+    assert main(["accept", "--config", cfg_path, "a0"]) == 0
+    store = SQLiteStore(db_path)
+    rec = {r.asset.id: r for r in read_all_records(store)}["a0"]
+    asyncio.run(store.close())
+    assert rec.state is AssetState.SAVED
+
+    capsys.readouterr()
+    for command in ("accept", "regenerate"):
+        assert main([command, "--config", cfg_path, "a0"]) == 1
+        assert "'a0' is saved" in capsys.readouterr().err
 
 
 def test_cli_approve_unknown_asset_id_fails(tmp_path, capsys):
@@ -406,7 +423,7 @@ def test_cli_argparse_dispatches_each_subcommand():
     assert parser.parse_args(["run", "--config", "c.yaml", "m.yaml"]).func is cli_module.cmd_run
     assert parser.parse_args(["resume", "--config", "c.yaml"]).func is cli_module.cmd_run
     assert parser.parse_args(["status", "--config", "c.yaml"]).func is cli_module.cmd_status
-    assert parser.parse_args(["approve", "--config", "c.yaml", "a0"]).func is cli_module.cmd_approve
+    assert parser.parse_args(["approve", "--config", "c.yaml", "a0"]).func is cli_module.cmd_regenerate
     assert parser.parse_args(["report", "--config", "c.yaml"]).func is cli_module.cmd_report
 
 

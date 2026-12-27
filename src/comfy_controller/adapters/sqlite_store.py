@@ -56,6 +56,11 @@ class DuplicatePromptId(SubmissionNotRecorded, sqlite3.IntegrityError):
     """
 
 
+class ReviewRefused(RuntimeError):
+    """`comfyctl accept`/`regenerate` on an unknown row, or on one whose state
+    does not allow it. The row is unchanged."""
+
+
 _MIGRATIONS: list[tuple[int, str]] = [
     (
         1,
@@ -447,50 +452,59 @@ class SQLiteStore:
                 raise
 
     async def requeue_for_regeneration(self, asset_id: str) -> None:
-        """Reset a row to a fresh, immediately-claimable PENDING state.
+        """`comfyctl regenerate`: reset a row that waits for a person to a fresh
+        PENDING one. Admin-only, so not part of the frozen `StorePort`.
 
-        Not part of `StorePort` (frozen -- see ports.py's header comment):
-        this is an admin-only operation `comfyctl approve` uses, in the same
-        spirit as `runner.read_all_records` duck-typing onto this class for
-        reporting rather than widening the frozen protocol for one caller.
-
-        `comfyctl approve` means "generate this again", not "the last
-        generation was actually fine" -- that second meaning is what
-        `transition(..., AssetState.SAVED)` already covers. So this clears
-        everything that belongs to the rejected run (`comfy_prompt_id`,
-        `job_key`, the last error/verdict/output paths) and, crucially,
-        resets `attempt` and `crash_count` to 0. Leaving `attempt` as-is would
-        hand `RetryPolicy.next_action` (called with `attempt=row['attempt']`
-        straight from this table) a counter that's already partway up the
-        backoff ladder, so the very first hiccup of the freshly-approved
-        re-run could jump straight to a terminal state instead of getting the
-        same full set of chances any new asset gets -- the opposite of what
-        approving something is supposed to buy it.
+        `attempt` and `crash_count` go back to 0 so the new run gets the same
+        full set of retries as any new asset.
         """
-        await asyncio.to_thread(self._requeue_for_regeneration_sync, asset_id)
+        await asyncio.to_thread(
+            self._review_sync,
+            asset_id,
+            """UPDATE assets
+               SET state='pending', attempt=0, job_key=NULL, comfy_prompt_id=NULL,
+                   output_paths_json='[]', last_error_json=NULL,
+                   last_verdict_json=NULL, crash_count=0, retry_after=NULL,
+                   reconciling=0
+               WHERE id=? AND state IN
+                   ('parked_approval', 'skipped_review', 'judge_unavailable', 'permanent_error')""",
+            "approved_for_regeneration",
+            "regenerate needs parked_approval, skipped_review, judge_unavailable or permanent_error",
+        )
 
-    def _requeue_for_regeneration_sync(self, asset_id: str) -> None:
+    async def accept(self, asset_id: str) -> None:
+        """`comfyctl accept`: a person overrules the judge, and the image on
+        disk is the final one. Verdict and output paths stay as they are.
+
+        Only rows the judge looked at: a recorded error means the output is
+        missing, unreadable, partial or was never judged.
+        """
+        await asyncio.to_thread(
+            self._review_sync,
+            asset_id,
+            """UPDATE assets SET state='saved'
+               WHERE id=? AND state IN ('parked_approval', 'skipped_review')
+                 AND last_error_json IS NULL AND output_paths_json != '[]'""",
+            "accepted_by_reviewer",
+            "accept needs parked_approval or skipped_review, with a finished image and no error",
+        )
+
+    def _review_sync(self, asset_id: str, update_sql: str, note: str, needs: str) -> None:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                # The state check is in the UPDATE itself, so a row a running
+                # controller has just claimed cannot be changed under it.
+                changed = self._conn.execute(update_sql, (asset_id,)).rowcount
                 row = self._conn.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
                 if row is None:
-                    self._conn.execute("ROLLBACK")
-                    raise KeyError(f"unknown asset id: {asset_id!r}")
-
-                self._conn.execute(
-                    """UPDATE assets
-                       SET state=?, attempt=0, job_key=NULL, comfy_prompt_id=NULL,
-                           output_paths_json='[]', last_error_json=NULL,
-                           last_verdict_json=NULL, crash_count=0, retry_after=NULL,
-                           reconciling=0
-                       WHERE id=?""",
-                    (AssetState.PENDING.value, asset_id),
-                )
+                    raise ReviewRefused(f"unknown asset id: {asset_id!r}")
+                if not changed:
+                    raise ReviewRefused(f"{asset_id!r} is {row['state']}; {needs}")
                 self._log_run(
-                    asset_id, 0, AssetState.PENDING,
-                    prompt_id=None, error_type=None,
-                    verdict_summary="approved_for_regeneration", duration=None,
+                    asset_id, row["attempt"], AssetState(row["state"]),
+                    prompt_id=row["comfy_prompt_id"], error_type=None,
+                    verdict_summary=note, duration=None,
                 )
                 self._conn.execute("COMMIT")
             except BaseException:

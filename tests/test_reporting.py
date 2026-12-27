@@ -156,9 +156,11 @@ def test_todo_lists_something_for_every_non_empty_bucket():
         make_record("judge-1", state=AssetState.JUDGE_UNAVAILABLE, last_error=make_error()),
     ]
     report = build_morning_report(None, records)
-    joined = " ".join(report.todo)
-    assert "awaiting review" in joined.lower() or "approve" in joined.lower()
-    assert "judge" in joined.lower()
+    waiting, unjudged = report.todo
+    # M8: "approve" meant both "keep it" and "make it again"; each has its own command now.
+    assert "comfyctl accept" in waiting and "comfyctl regenerate" in waiting
+    assert "never judged" in unjudged and "accept" not in unjudged
+    assert "approve " not in waiting + unjudged
 
 
 def test_todo_says_nothing_needed_on_a_clean_run():

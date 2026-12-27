@@ -173,31 +173,39 @@ the actual cause (§1, and the ComfyUI log at
 restarting without fixing the underlying problem just spends the next
 three restarts the same way.
 
-## 4. Approving parked assets
+## 4. Accepting or regenerating parked assets
 
-`PARKED_APPROVAL` means the judge ran and rendered a verdict but the
-asset's rubric result needs a human sign-off before it's treated as final
-(see `config/rubric.yaml` and `src/comfy_controller/models.py::QCVerdict`).
-To review and act on one:
+`parked_approval` and `skipped_review` rows wait for a person. Look at the
+image, then either keep it or have it made again:
 
 ```bash
-# See what's waiting
-sqlite3 -header -column "$DB" "SELECT id, job_key, output_paths_json FROM assets WHERE state='parked_approval';"
+# See what's waiting, and why (failed checks, or the error)
+sqlite3 -header -column "$DB" "SELECT id, state, output_paths_json, last_verdict_json, last_error_json
+  FROM assets WHERE state IN ('parked_approval','skipped_review');"
 
-# See why the judge parked it -- which checks failed and its evidence text
-sqlite3 -header -column "$DB" "SELECT last_verdict_json FROM assets WHERE id='<id>';" | python3 -m json.tool
+# Look at the image: output paths are relative to comfy_output_dir
+open "/opt/comfy-controller/output/<path from output_paths_json>"
 
-# Look at the actual output before deciding
-open "<output_path_from_output_paths_json>"   # or scp it down / view via the sync destination
+# The image is good: mark it SAVED. The verdict and paths are kept.
+comfyctl accept --config /etc/comfy-controller/controller.yaml <id>
+
+# The image is not good: make it again. This clears the old result and its
+# retry count; the next run (§3) picks the row up.
+comfyctl regenerate --config /etc/comfy-controller/controller.yaml <id>
 ```
 
-Once `cli.py` lands, the intended interface is an approve/reject subcommand
-that writes the transition through the same `StorePort.transition()` path
-everything else uses (never hand-edit `state` directly in SQL — that
-bypasses the `run_log` audit trail and the crash-count bookkeeping). Until
-that subcommand exists, treat approval as informational only: the correct
-manual escape hatch is to give a human-reviewed disposition to whoever owns
-`cli.py`'s approve flow, not to `UPDATE assets SET state=...` by hand.
+`approve` is the old name of `regenerate` and still works. It does **not**
+accept the image.
+
+| State | `accept` | `regenerate` |
+|---|---|---|
+| `parked_approval`, `skipped_review` | yes, if there is an image and no recorded error | yes |
+| `judge_unavailable` (never judged), `permanent_error` (no image) | no | yes |
+| `pending`, `claimed`, `submitted`, `retry_wait`, `saved` | no | no |
+
+A refused command exits 1, names the current state and changes nothing. Both
+commands are recorded in `run_log` (`accepted_by_reviewer`,
+`approved_for_regeneration`), so never `UPDATE assets SET state=...` by hand.
 
 ## 5. `JUDGE_UNAVAILABLE` vs. a rubric failure
 

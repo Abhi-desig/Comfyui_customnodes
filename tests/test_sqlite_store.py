@@ -26,7 +26,7 @@ from hypothesis import strategies as st
 import pytest
 
 from comfy_controller.adapters import sqlite_store
-from comfy_controller.adapters.sqlite_store import SQLiteStore, SubmissionNotRecorded
+from comfy_controller.adapters.sqlite_store import ReviewRefused, SQLiteStore, SubmissionNotRecorded
 from comfy_controller.models import Asset, AssetState, ExecutionError, QCVerdict, CheckResult
 
 
@@ -204,6 +204,62 @@ def test_no_two_assets_share_prompt_id(tmp_path):
     except sqlite3.IntegrityError:
         raised = True
     assert raised, "UNIQUE constraint on comfy_prompt_id must reject a duplicate"
+
+
+def _row_in(store, state: str, *, error: ExecutionError | None = None, paths: str = '["o.png"]') -> dict:
+    """Put a claimed, submitted row "x" into `state` and return it."""
+    run(store.load_batch([Asset(id="x", workflow="w.json")]))
+    run(store.claim_next())
+    run(store.record_submission("x", "p1"))
+    store._conn.execute(
+        "UPDATE assets SET state=?, output_paths_json=?, last_verdict_json=?, last_error_json=? WHERE id='x'",
+        (state, paths, _sample_verdict(False).model_dump_json(), error.model_dump_json() if error else None),
+    )
+    return _row(store)
+
+
+def _row(store) -> dict:
+    return dict(store._conn.execute("SELECT * FROM assets WHERE id='x'").fetchone())
+
+
+def _last_log(store) -> tuple:
+    return tuple(store._conn.execute(
+        "SELECT state, prompt_id, verdict_summary FROM run_log ORDER BY log_id DESC LIMIT 1").fetchone())
+
+
+@pytest.mark.parametrize("state", [s.value for s in AssetState])
+def test_regenerate_and_accept_only_touch_rows_that_wait_for_a_person(tmp_path, state):
+    """M8: approving a row that was being processed reset it under the worker."""
+    store = SQLiteStore(tmp_path / "regenerate.db")
+    before = _row_in(store, state)
+    if state in ("parked_approval", "skipped_review", "judge_unavailable", "permanent_error"):
+        run(store.requeue_for_regeneration("x"))
+        assert (_row(store)["state"], _row(store)["attempt"]) == ("pending", 0)
+        assert _last_log(store) == ("pending", None, "approved_for_regeneration")
+    else:
+        with pytest.raises(ReviewRefused, match=f"is {state}"):
+            run(store.requeue_for_regeneration("x"))
+        assert _row(store) == before
+
+    store = SQLiteStore(tmp_path / "accept.db")
+    before = _row_in(store, state)
+    if state in ("parked_approval", "skipped_review"):
+        run(store.accept("x"))
+        assert _row(store) == before | {"state": "saved"}  # verdict and output paths kept
+        assert _last_log(store) == ("saved", "p1", "accepted_by_reviewer")
+    else:
+        with pytest.raises(ReviewRefused, match=f"is {state}"):
+            run(store.accept("x"))
+        assert _row(store) == before
+
+
+@pytest.mark.parametrize("broken", [{"error": ExecutionError(prompt_id="p")}, {"paths": "[]"}])
+def test_accept_refuses_a_parked_row_without_a_finished_image(tmp_path, broken):
+    store = SQLiteStore(tmp_path / "s.db")
+    before = _row_in(store, "parked_approval", **broken)
+    with pytest.raises(ReviewRefused, match="finished image"):
+        run(store.accept("x"))
+    assert _row(store) == before
 
 
 # ------------------------------------------------------------------ stateful test
