@@ -3,14 +3,15 @@
 Two things make ComfyUI's HTTP+WS API easy to get subtly wrong, and both are
 load-bearing here:
 
-  * `execution_error` is sent with broadcast=False — it only reaches the
+  * A prompt's events are sent with broadcast=False — they only reach the
     websocket connection whose `clientId` matches the `client_id` the prompt
     was submitted with. Get that mismatched (or reconnect without keeping the
-    same id) and node failures silently vanish.
+    same id) and the end of a job goes unnoticed.
+  * `execution_success` goes out before `/history/{prompt_id}` has the entry.
+    So events only wake the waiting `await_outcome`; the outcome itself is
+    always read from history.
   * The websocket *will* drop. A batch runs for hours; a reconnect must not
-    lose track of prompts already in flight, so on reconnect we reconcile
-    every still-unresolved prompt_id against `/history/{prompt_id}` before
-    resuming the normal event loop.
+    lose track of prompts already in flight, so it wakes every waiter to ask.
 """
 
 from __future__ import annotations
@@ -171,8 +172,7 @@ def outcome_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
 
 def _execution_seconds(messages: list[Any] | None) -> float | None:
     """Time ComfyUI spent running the prompt, from its `(event, data)` status
-    messages (`timestamp` in epoch ms, the same in history and over the
-    websocket). None when either end is missing or the clock stepped back."""
+    messages (`timestamp` in epoch ms). None when either end is missing or the clock stepped back."""
     stamps = {
         msg[0]: msg[1].get("timestamp")
         for msg in messages or []
@@ -286,12 +286,8 @@ class ComfyHTTP:
         # Event fan-out for events() consumers.
         self._subscribers: list[asyncio.Queue[dict[str, Any]]] = []
 
-        # Outcome tracking, keyed by prompt_id, so await_outcome() and the
-        # reconnect-reconciliation pass share one source of truth.
-        self._in_flight: set[str] = set()
-        self._results: dict[str, JobOutcome] = {}
+        # Per unfinished prompt_id: set when it is worth asking ComfyUI how it ended.
         self._waiters: dict[str, asyncio.Event] = {}
-        self._starts: dict[str, dict[str, Any]] = {}  # execution_start payloads of running prompts
 
     # ------------------------------------------------------------- lifecycle
 
@@ -392,7 +388,7 @@ class ComfyHTTP:
                 await self.interrupt(prompt_id)
             raise ComfyValidationError(f"ComfyUI rejected part of the graph: {node_errors}")
 
-        self._in_flight.add(prompt_id)
+        self._waiters.setdefault(prompt_id, asyncio.Event())
         return prompt_id
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
@@ -409,42 +405,25 @@ class ComfyHTTP:
     async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
         self._ensure_reader_started()
 
-        cached = self._results.pop(prompt_id, None)
-        if cached is not None:
-            self._waiters.pop(prompt_id, None)
-            return cached
-
         waiter = self._waiters.setdefault(prompt_id, asyncio.Event())
-        # Every exit path — resolved, timed out, cancelled, or the defensive
-        # RuntimeError below — must drop the waiter and stop treating the
-        # prompt as in flight. Leaking either means an unbounded dict for a
-        # batch that runs for hours, plus a /history round-trip for that dead
-        # prompt on every single websocket reconnect from here on.
+        # Every exit path — resolved, timed out or cancelled — must drop the
+        # waiter, or a batch that runs for hours grows the dict without bound.
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         try:
             while True:
-                try:
+                # Unwoken, ask anyway: an event was missed, or a restart emptied the queue.
+                with contextlib.suppress(asyncio.TimeoutError):
                     slice_s = max(0.0, min(_LOST_CHECK_S, deadline - loop.time()))
                     await asyncio.wait_for(waiter.wait(), timeout=slice_s)
-                    break
-                except asyncio.TimeoutError:
-                    pass
-                # A missed event, or a ComfyUI restart that emptied its queue: ask.
+                waiter.clear()
                 found = await self._finished_or_lost(prompt_id)
                 if found is not None:
                     return found
                 if loop.time() >= deadline:
                     raise asyncio.TimeoutError
-
-            result = self._results.pop(prompt_id, None)
-            if result is None:  # pragma: no cover - defensive; _resolve always sets one
-                raise RuntimeError(f"waiter for {prompt_id} fired without a stored outcome")
-            return result
         finally:
             self._waiters.pop(prompt_id, None)
-            self._starts.pop(prompt_id, None)
-            self._in_flight.discard(prompt_id)
 
     async def queue_ids(self) -> set[str]:
         """prompt_ids ComfyUI holds right now, running or pending."""
@@ -459,8 +438,9 @@ class ComfyHTTP:
         nothing of the prompt (its queue and history are in memory only, so a
         restart forgets them); None while it is still queued or ComfyUI is down."""
         try:
-            # Queue first: a prompt only moves queue -> history, so once it is
-            # not queued, history alone decides. The other order races.
+            # Queue first: a prompt only moves queue -> history (in one step,
+            # under ComfyUI's lock), so once it is not queued, history alone
+            # decides. The other order races.
             if prompt_id in await self.queue_ids():
                 return None
             entry = await self.history(prompt_id)
@@ -515,11 +495,10 @@ class ComfyHTTP:
                     self._ws = ws
                     backoff = self._ws_backoff_initial
                     self._connected_once.set()
-                    # A reconnect must not lose track of prompts already in
-                    # flight: reconcile each against history before resuming
-                    # the normal event loop, in case its outcome event fired
-                    # while we were disconnected.
-                    await self._reconcile_in_flight()
+                    # Prompts may have finished, or been lost in a restart,
+                    # while we were disconnected: have every waiter ask now.
+                    for waiter in self._waiters.values():
+                        waiter.set()
 
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
@@ -527,7 +506,7 @@ class ComfyHTTP:
                                 event = json.loads(msg.data)
                             except json.JSONDecodeError:
                                 continue
-                            await self._dispatch_event(event)
+                            self._dispatch_event(event)
                         elif msg.type == aiohttp.WSMsgType.BINARY:
                             # Preview frame — strip the header and move on;
                             # must never break the text-event loop.
@@ -556,57 +535,13 @@ class ComfyHTTP:
         host = self.base_url.split("://", 1)[-1]
         return f"{scheme}://{host}/ws?clientId={self.client_id}"
 
-    async def _reconcile_in_flight(self) -> None:
-        # A history entry only exists once execution has actually finished
-        # (success or error), so presence in history (not status.completed)
-        # means "terminal". A reconnect is also when a restarted ComfyUI has
-        # forgotten our prompts: report those lost now, not after a timeout.
-        for prompt_id in list(self._in_flight):
-            found = await self._finished_or_lost(prompt_id)
-            if found is not None:
-                await self._resolve(prompt_id, found)
-
-    async def _dispatch_event(self, event: dict[str, Any]) -> None:
+    def _dispatch_event(self, event: dict[str, Any]) -> None:
         for queue in list(self._subscribers):
             queue.put_nowait(event)
 
-        etype = event.get("type")
+        # `executing` with no node is the one event ComfyUI sends after it wrote
+        # the history entry, for every kind of outcome. execution_success/_error/
+        # _interrupted come before it, when history has no outputs to read yet.
         data = event.get("data") or {}
-        prompt_id = data.get("prompt_id")
-        if not prompt_id:
-            return
-
-        if etype == "execution_start":
-            self._starts[prompt_id] = data
-            return
-        if etype not in _END_EVENTS:
-            return
-        # Not from history: ComfyUI writes that entry only after sending this event.
-        gpu_seconds = _execution_seconds([("execution_start", self._starts.pop(prompt_id, {})), (etype, data)])
-
-        if etype == "execution_error":
-            error = ExecutionError(
-                prompt_id=prompt_id,
-                node_id=data.get("node_id"),
-                node_type=data.get("node_type"),
-                exception_message=data.get("exception_message", ""),
-                exception_type=data.get("exception_type", ""),
-                traceback=data.get("traceback", []) or [],
-            )
-            await self._resolve(
-                prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False, error=error, gpu_seconds=gpu_seconds)
-            )
-        elif etype == "execution_success":
-            entry = await self.history(prompt_id)
-            paths = _extract_output_paths((entry or {}).get("outputs", {}))
-            await self._resolve(
-                prompt_id,
-                JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=paths, gpu_seconds=gpu_seconds),
-            )
-        else:
-            await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False, gpu_seconds=gpu_seconds))
-
-    async def _resolve(self, prompt_id: str, outcome: JobOutcome) -> None:
-        self._results[prompt_id] = outcome
-        self._in_flight.discard(prompt_id)
-        self._waiters.setdefault(prompt_id, asyncio.Event()).set()
+        if event.get("type") == "executing" and data.get("node") is None and data.get("prompt_id"):
+            self._waiters.setdefault(data["prompt_id"], asyncio.Event()).set()

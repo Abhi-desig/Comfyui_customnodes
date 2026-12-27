@@ -82,3 +82,28 @@ async def test_object_info_and_argv():
             assert stats["system"]["argv"] == ["main.py", "--cache-none"]
     finally:
         await fc.stop()
+
+
+@pytest.mark.parametrize("fault,end", [(Fault.NONE, "execution_success"), (Fault.NODE_ERROR, "execution_error")])
+async def test_history_entry_comes_after_the_end_event_and_before_executing_none(fault, end):
+    """ComfyUI's order: end event, clean-up, task_done() (queue to history in
+    one step), then `executing` with node None."""
+    fc = FakeComfy(FakeComfyState(fault=fault, step_delay=0.0, history_delay=0.2))
+    base = await fc.start()
+    try:
+        async with aiohttp.ClientSession() as s, s.ws_connect(f"{base}/ws?clientId=c") as ws:
+            pid = str(uuid.uuid4())
+            await s.post(f"{base}/prompt", json={"prompt": _GRAPH, "prompt_id": pid, "client_id": "c"})
+
+            async def in_queue_and_history() -> tuple[bool, bool]:
+                running = (await (await s.get(f"{base}/queue")).json())["queue_running"]
+                return bool(running), pid in await (await s.get(f"{base}/history/{pid}")).json()
+
+            while (await ws.receive_json(timeout=5))["type"] != end:
+                pass
+            assert await in_queue_and_history() == (True, False)
+            event = await ws.receive_json(timeout=5)
+            assert event == {"type": "executing", "data": {"node": None, "prompt_id": pid}}
+            assert await in_queue_and_history() == (False, True)
+    finally:
+        await fc.stop()

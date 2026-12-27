@@ -204,7 +204,7 @@ async def test_node_error_populates_execution_error(fake_comfy):
 
 
 @pytest.mark.parametrize("fault", [Fault.SLOW, Fault.NODE_ERROR])
-async def test_gpu_seconds_are_the_execution_time_whichever_way_the_outcome_arrives(fake_comfy, fault):
+async def test_gpu_seconds_are_the_execution_time_not_the_wait(fake_comfy, fault):
     """H14: two jobs queued together; the second one's wait behind the first is not GPU time."""
     fc, base_url = fake_comfy
     fc.state.fault, fc.state.slow_seconds = fault, 0.3
@@ -212,26 +212,93 @@ async def test_gpu_seconds_are_the_execution_time_whichever_way_the_outcome_arri
     try:
         ids = [await comfy.submit(SAMPLE_GRAPH, job_key=f"k{i}") for i in range(2)]
         for pid in ids:
-            over_ws = await comfy.await_outcome(pid, timeout=5)
+            outcome = await comfy.await_outcome(pid, timeout=5)
             messages = fc._history[pid]["status"]["messages"]
             executed = (messages[-1][1]["timestamp"] - messages[0][1]["timestamp"]) / 1000
-            assert over_ws.succeeded is (fault is Fault.SLOW)
-            assert over_ws.gpu_seconds == executed
-            assert outcome_from_history(pid, fc._history[pid]).gpu_seconds == executed
-        assert comfy._starts == {}
+            assert outcome.succeeded is (fault is Fault.SLOW)
+            assert outcome.gpu_seconds == executed
     finally:
         await comfy.close()
 
 
-async def test_gpu_seconds_of_an_interrupted_job_and_of_one_without_timestamps(comfy: ComfyHTTP):
-    await comfy._dispatch_event({"type": "execution_start", "data": {"prompt_id": "p", "timestamp": 1_000}})
-    await comfy._dispatch_event({"type": "execution_interrupted", "data": {"prompt_id": "p", "timestamp": 8_500}})
-    assert (await comfy.await_outcome("p", timeout=1)).gpu_seconds == 7.5
-
+def test_gpu_seconds_of_an_interrupted_job_and_of_one_without_timestamps():
+    end = ["execution_interrupted", {"prompt_id": "p", "timestamp": 8_500}]
+    messages = [["execution_start", {"prompt_id": "p", "timestamp": 1_000}], end]
+    assert outcome_from_history("p", {"status": {"status_str": "error", "messages": messages}}).gpu_seconds == 7.5
     # Unknown is None, never 0: the runner must not read it as "no GPU used".
-    await comfy._dispatch_event({"type": "execution_interrupted", "data": {"prompt_id": "q", "timestamp": 8_500}})
-    assert (await comfy.await_outcome("q", timeout=1)).gpu_seconds is None
-    assert outcome_from_history("r", {"status": {"status_str": "success", "messages": []}}).gpu_seconds is None
+    assert outcome_from_history("p", {"status": {"status_str": "error", "messages": [end]}}).gpu_seconds is None
+
+
+# ------------------------------------- execution_success before its history entry
+
+
+async def _wait_for_event(comfy: ComfyHTTP, etype: str) -> None:
+    async for event in comfy.events():
+        if event["type"] == etype:
+            return
+
+
+async def test_success_waits_for_its_history_entry_without_holding_up_the_reader(
+    fake_comfy, comfy: ComfyHTTP, monkeypatch
+):
+    """ComfyUI sends execution_success first and writes history after its clean-up.
+    Reading history at once turned a good job into "success, no files"."""
+    monkeypatch.setattr(comfy_http, "_LOST_CHECK_S", 0.05)  # the lost check fires many times in the gap
+    fc, _ = fake_comfy
+    fc.state.history_delay = 0.5
+    seen = asyncio.create_task(_wait_for_event(comfy, "execution_success"))
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="late")
+    waiting = asyncio.create_task(comfy.await_outcome(prompt_id, timeout=5))
+    await asyncio.wait_for(seen, timeout=5)
+
+    other = asyncio.create_task(_wait_for_event(comfy, "ping"))
+    await asyncio.sleep(0)  # let it subscribe
+    await fc._send("ping", {}, None)
+    await asyncio.wait_for(other, timeout=0.3)  # the reader still delivers other events
+    assert prompt_id not in fc._history and not waiting.done()
+
+    outcome = await waiting
+    assert outcome.succeeded and outcome.output_paths == ["late_00001_.png"]
+
+
+async def test_restart_between_success_and_its_history_entry_is_a_lost_prompt(fake_comfy, comfy: ComfyHTTP):
+    fc, _ = fake_comfy
+    fc.state.history_delay = 60.0
+    seen = asyncio.create_task(_wait_for_event(comfy, "execution_success"))
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="late")
+    await asyncio.wait_for(seen, timeout=5)
+    await fc.restart()
+    outcome = await comfy.await_outcome(prompt_id, timeout=10)
+    assert outcome.error is not None and outcome.error.exception_type == "PromptLost"
+
+
+async def test_history_entry_that_never_comes_is_bounded_by_the_timeout_and_by_close(fake_comfy):
+    fc, base_url = fake_comfy
+    fc.state.history_delay = 60.0
+    comfy = ComfyHTTP(base_url)
+    seen = asyncio.create_task(_wait_for_event(comfy, "execution_success"))
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="late")
+    await asyncio.wait_for(seen, timeout=5)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(comfy.await_outcome(prompt_id, timeout=0.2), timeout=5)
+    assert comfy._waiters == {}
+
+    waiting = asyncio.create_task(comfy.await_outcome(prompt_id, timeout=30))
+    await asyncio.sleep(0.05)
+    await asyncio.wait_for(comfy.close(), timeout=2)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+
+async def test_success_without_files_is_still_a_success_and_may_end_before_anyone_waits(
+    fake_comfy, comfy: ComfyHTTP
+):
+    fc, _ = fake_comfy
+    fc._history["p"] = {"prompt": [], "outputs": {}, "status": {"status_str": "success", "messages": []}}
+    comfy._dispatch_event({"type": "executing", "data": {"node": None, "prompt_id": "p"}})
+    outcome = await asyncio.wait_for(comfy.await_outcome("p", timeout=30), timeout=5)
+    assert outcome.succeeded and outcome.output_paths == [] and outcome.error is None
 
 
 # ------------------------------------------------------------- rejected graphs
@@ -499,7 +566,7 @@ async def test_reconciles_missed_outcome_via_history_after_reconnect(fake_comfy)
         # This is what startup reconciliation (or a resumed reader after a
         # drop) would have recorded: "we submitted this, we don't know how it
         # ended yet".
-        comfy._in_flight.add(prompt_id)
+        comfy._waiters[prompt_id] = asyncio.Event()
 
         outcome = await comfy.await_outcome(prompt_id, timeout=5)
         assert not outcome.succeeded

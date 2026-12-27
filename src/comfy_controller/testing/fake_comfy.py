@@ -13,6 +13,8 @@ Faithful to the real server where it matters:
   * `/prompt` validates like the real server: unknown node types and graphs
     with no output node are rejected with HTTP 400 and an EMPTY node_errors
   * queue and history live in memory, so `restart()` loses them
+  * a job's end event goes out first; a moment later it moves from the queue to
+    history in one step, and only then does `executing` with node None follow
 """
 
 from __future__ import annotations
@@ -71,6 +73,7 @@ class FakeComfyState:
     fault_after_n_jobs: int = 0
     slow_seconds: float = 30.0
     step_delay: float = 0.01
+    history_delay: float = 0.02  # from a job's end event to its history entry
     # When set, actually write the PNG that `/history` claims exists. Real
     # ComfyUI does, and the controller verifies the file is readable before
     # judging -- a fake that only reports filenames lets that check pass
@@ -308,6 +311,16 @@ class FakeComfy:
             messages.append((event, data))
             await self._send(event, data, cid)
 
+        async def finish(status: str, outputs: dict[str, Any]) -> None:
+            # Real ComfyUI cleans up, then task_done() swaps queue for history under one lock.
+            await asyncio.sleep(self.state.history_delay)
+            if self._running is job:
+                self._running = None
+            self._history[pid] = {"prompt": [], "outputs": outputs,
+                                  "status": {"status_str": status, "completed": status == "success",
+                                             "messages": messages}}
+            await self._send("executing", {"node": None, "prompt_id": pid}, cid)
+
         await message("execution_start", {"prompt_id": pid})
         await self._send("executing", {"node": "1", "prompt_id": pid}, cid)
 
@@ -332,9 +345,7 @@ class FakeComfy:
                        "exception_type": err[0], "exception_message": err[1],
                        "traceback": [], "current_inputs": {}, "current_outputs": []}
             await message("execution_error", payload)   # submitting client only
-            self._history[pid] = {"prompt": [], "outputs": {},
-                                  "status": {"status_str": "error", "completed": False,
-                                             "messages": messages}}
+            await finish("error", {})
             return
 
         if fault is Fault.NONE:
@@ -349,11 +360,8 @@ class FakeComfy:
         outputs = {"9": {"images": [{"filename": filename,
                                      "subfolder": "", "type": "output"}]}}
         await self._send("executed", {"node": "9", "output": outputs["9"], "prompt_id": pid}, cid)
-        await self._send("executing", {"node": None, "prompt_id": pid}, cid)
         await message("execution_success", {"prompt_id": pid})
-        self._history[pid] = {"prompt": [], "outputs": outputs,
-                              "status": {"status_str": "success", "completed": True,
-                                         "messages": messages}}
+        await finish("success", outputs)
         self.state.executed_count += 1
 
     def _write_output(self, filename: str) -> None:
