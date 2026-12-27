@@ -30,7 +30,6 @@ from ..reporting import (
     AlertCoalescer,
     FailureRateRow,
     MorningReport,
-    approval_reason,
     build_morning_report,
     completed_line,
     error_reason,
@@ -248,7 +247,7 @@ class SlackNotifier:
 def _render_details(report: MorningReport) -> list[Block]:
     blocks: list[Block] = []
     for title, records, reason in (
-        ("*Awaiting approval ({}):*", report.awaiting_approval, approval_reason),
+        ("*Awaiting approval ({}):*", report.awaiting_approval, skip_reason),
         ("*Skipped for review ({}):*", report.skipped_for_review, skip_reason),
         # Never merged into "skipped for review": the judge infrastructure broke,
         # the asset did not fail the rubric.

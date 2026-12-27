@@ -6,7 +6,6 @@ and inspect, never the real slack_sdk transport.
 
 from __future__ import annotations
 
-import json
 import re
 from io import BytesIO
 
@@ -150,6 +149,24 @@ def test_judge_unavailable_is_never_merged_into_skipped_for_review():
     assert error_reason(report.judge_unavailable[0]) == "529 overloaded"
 
 
+async def test_reports_say_why_an_asset_waits_for_a_person(capsys):
+    split = QCVerdict(checks=[
+        CheckResult(name="logo", evidence="present", passed=True),
+        CheckResult(name="_low_confidence", evidence="self-consistency split: logo: 2/3 samples passed", passed=False),
+    ])
+    records = [
+        make_record("same", state=AssetState.PARKED_APPROVAL, last_verdict=make_verdict(),
+                    last_error=make_error("a retry would make the same one again")),
+        make_record("split", state=AssetState.PARKED_APPROVAL, last_verdict=split),
+    ]
+    client = FakeSlackClient()
+    await SlackNotifier(channel="C1", client=client).morning_report({}, records)
+    await ConsoleNotifier().morning_report({}, records)
+    for text in (_sections(client.messages[1])[0], capsys.readouterr().out):
+        assert "a retry would make the same one again; failed: colour -- colour palette" in text
+        assert "the judge's votes were split: logo: 2/3 samples passed" in text
+
+
 def test_completed_count_prefers_summary_over_records():
     records = [make_record("a", state=AssetState.SAVED)]
     summary = {AssetState.SAVED: 100}
@@ -285,20 +302,6 @@ async def test_alert_coalescer_keeps_distinct_titles_separate():
 # ------------------------------------------------------------------- SlackNotifier
 
 
-async def test_both_reports_say_why_a_row_waits(capsys):
-    records = [
-        make_record("frames", state=AssetState.PARKED_APPROVAL, last_error=make_error("frame 1 split"),
-                    last_verdict=make_verdict()),
-        make_record("image", state=AssetState.PARKED_APPROVAL, last_verdict=make_verdict()),
-    ]
-    client = FakeSlackClient()
-    await SlackNotifier(channel="C1", client=client).morning_report({}, records)
-    await ConsoleNotifier().morning_report({}, records)
-    for text in (json.dumps(client.messages[0]["blocks"]), capsys.readouterr().out):
-        assert "frame 1 split" in text
-        assert f"failed: {make_verdict().failed_checks[0]}" in text
-
-
 async def test_slack_batch_started_sends_one_message():
     client = FakeSlackClient()
     notifier = SlackNotifier(channel="C1", client=client)
@@ -378,8 +381,7 @@ async def test_slack_long_report_arrives_and_says_what_was_cut():
         section = next(t for t in _sections(details) if title in t)
         shown = section.count("\n- ")
         assert shown and section.endswith(f"... and {30 - shown} more")
-        if title != "Awaiting approval":
-            assert " ..." in section.split("\n")[1]  # one long line is cut, visibly
+        assert " ..." in section.split("\n")[1]  # one long line is cut, visibly
     table = _sections(details)[-1]
     assert table.endswith("```") and re.search(r"\.\.\. and \d+ more\n```$", table)
 

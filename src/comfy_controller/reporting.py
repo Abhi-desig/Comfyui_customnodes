@@ -177,21 +177,17 @@ def completed_line(report: MorningReport) -> str:
 
 
 def skip_reason(record: AssetRecord) -> str:
-    """Human-readable reason a SKIPPED_REVIEW asset needs a look: the judge's
-    own verdict, falling back to the raw error if there's no verdict at all."""
-    if record.last_verdict is not None:
-        failed = ", ".join(record.last_verdict.failed_checks) or "unspecified check"
-        critique = f" -- {record.last_verdict.critique}" if record.last_verdict.critique else ""
-        return f"failed: {failed}{critique}"
-    return error_reason(record)
-
-
-def approval_reason(record: AssetRecord) -> str:
-    """Why a PARKED_APPROVAL row waits: the runner's own words first, because
-    for a sequence they name the frames."""
-    if record.last_error is not None:
+    """Why a SKIPPED_REVIEW or PARKED_APPROVAL asset needs a look: the error
+    (which for a parked image is the reason for parking), then the verdict."""
+    if record.last_verdict is None:
         return error_reason(record)
-    return skip_reason(record) if record.last_verdict is not None else "pending human review"
+    failed = ", ".join(
+        c.evidence.replace("self-consistency split", "the judge's votes were split") if c.name == "_low_confidence" else c.name
+        for c in record.last_verdict.checks if not c.passed
+    ) or "unspecified check"
+    critique = f" -- {record.last_verdict.critique}" if record.last_verdict.critique else ""
+    error = f"{error_reason(record)}; " if record.last_error is not None else ""
+    return f"{error}failed: {failed}{critique}"
 
 
 def error_reason(record: AssetRecord) -> str:

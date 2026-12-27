@@ -9,7 +9,7 @@ from __future__ import annotations
 import structlog
 
 from ..models import AssetRecord, AssetState
-from ..reporting import AlertCoalescer, approval_reason, build_morning_report, completed_line, error_reason, skip_reason
+from ..reporting import AlertCoalescer, build_morning_report, completed_line, error_reason, skip_reason
 
 log = structlog.get_logger(__name__)
 
@@ -83,7 +83,7 @@ def _render_morning_report_text(report) -> str:  # noqa: ANN001 - MorningReport,
         if len(records) > _MAX_LISTED:
             lines.append(f"  ... and {len(records) - _MAX_LISTED} more")
 
-    _section("Awaiting approval", report.awaiting_approval, approval_reason)
+    _section("Awaiting approval", report.awaiting_approval, skip_reason)
     _section("Skipped for review", report.skipped_for_review, skip_reason)
     # Its own section, distinct from "skipped for review": infra broke here,
     # the asset itself was never judged as bad.
