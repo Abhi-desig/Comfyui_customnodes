@@ -46,7 +46,7 @@ _Z95 = 1.959964
 # Rough sizes for the cost estimate; the real spend is printed after a run.
 _TEXT_TOKENS = 1500
 _REPLY_TOKENS = 700
-_PX_PER_TOKEN = 750
+PX_PER_TOKEN = 750
 _MAX_IMAGE_TOKENS = 4784
 
 Vote = dict[str, bool]  # check name -> passed
@@ -115,7 +115,7 @@ def load_labels(csv_path: Path, required: list[str]) -> list[LabelledImage]:
         if key in first_row:
             problems.append(f"row {number}: same image and brief as row {first_row[key]}; remove one")
         first_row.setdefault(key, number)
-        tokens = min(width * height // _PX_PER_TOKEN, _MAX_IMAGE_TOKENS)
+        tokens = min(width * height // PX_PER_TOKEN, _MAX_IMAGE_TOKENS)
         images.append(LabelledImage(path, brief, {c: v == "pass" for c, v in labels.items()}, key, tokens))
 
     if not images and not problems:
@@ -232,9 +232,9 @@ def _cell(hits: int, n: int) -> str:
 # ------------------------------------------------------------------------- CLI
 
 
-def call_cost(rubric: RubricConfig, model: str, image: LabelledImage) -> float:
+def call_cost(rubric: RubricConfig, model: str, image_tokens: int) -> float:
     rates = rubric.pricing[model]
-    tokens_in = _TEXT_TOKENS + image.tokens + sum(_MAX_IMAGE_TOKENS for c in rubric.checks for _ in c.exemplar_images)
+    tokens_in = _TEXT_TOKENS + image_tokens + sum(_MAX_IMAGE_TOKENS for c in rubric.checks for _ in c.exemplar_images)
     return (tokens_in * rates["input_per_mtok"] + _REPLY_TOKENS * rates["output_per_mtok"]) / 1_000_000
 
 
@@ -261,7 +261,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     if rubric.model not in models and any(rubric.votes_first(m) for m in models):
         models.append(rubric.model)
         print(f"{rubric.model} is included too: in a real run it judges again whatever a cheaper model fails.")
-    models.sort(key=lambda m: sum(call_cost(rubric, m, i) for i in images))
+    models.sort(key=lambda m: sum(call_cost(rubric, m, i.tokens) for i in images))
     for check in checks:
         failed = sum(not i.labels[check] for i in images)
         if failed < failures_needed(args.target):
@@ -274,7 +274,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     todo = [t for t in todo if t[2] > 0]
     if todo:
         calls = sum(missing for _, _, missing in todo)
-        cost = sum(missing * call_cost(rubric, m, i) for i, m, missing in todo)
+        cost = sum(missing * call_cost(rubric, m, i.tokens) for i, m, missing in todo)
         print(f"This needs {calls} paid calls to {', '.join(models)}: about ${cost:.2f}.")
         if not args.yes:
             print("Nothing was spent. Add --yes to go ahead.")
@@ -335,7 +335,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         # so a model that fails nearly everything saves nothing.
         saves = True
         if second_model:
-            alone, first_cost = (n * sum(call_cost(rubric, m, i) for i in images) / len(images) for m in (second_model, model))
+            alone, first_cost = (n * sum(call_cost(rubric, m, i.tokens) for i in images) / len(images) for m in (second_model, model))
             sent_on = good_sent_on / good if good else 1
             both = first_cost + (sent_on + (1 - sent_on) * SPOT_CHECK_PERCENT / 100) * alone
             saves = both < alone

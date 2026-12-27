@@ -14,11 +14,10 @@ import sqlite3
 import statistics
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 from .adapters.claude_judge import SPOT_CHECK_PERCENT, RubricConfig
-from .calibration import _PX_PER_TOKEN, call_cost
+from .calibration import PX_PER_TOKEN, call_cost
 from .config import BudgetConfig
 from .models import Asset, AssetKind
 
@@ -159,7 +158,7 @@ def build_plan(
     def cost(model: str) -> float:
         if model not in rubric.pricing:
             return 0.0
-        return judge_calls * call_cost(rubric, model, SimpleNamespace(tokens=1024 * 1024 // _PX_PER_TOKEN))
+        return judge_calls * call_cost(rubric, model, 1024 * 1024 // PX_PER_TOKEN)
 
     judge_usd = judge_usd_low = cost(rubric.model)
     if rubric.first_tier_model:
@@ -183,7 +182,8 @@ def build_plan(
     for name, low, high, limit, amount in (
         ("max_wall_clock_s", seconds_p50, seconds_p90, budget.max_wall_clock_s, "{:.0f}s"),
         ("max_gpu_seconds", seconds_p50, seconds_p90, budget.max_gpu_seconds, "{:.0f}s"),
-        ("max_judge_usd", judge_usd_low, judge_usd, budget.max_judge_usd, "${:.2f}"),
+        # The token counts are guesses on the high side: short answers and cached text can halve the bill.
+        ("max_judge_usd", judge_usd_low / 2, judge_usd, budget.max_judge_usd, "${:.2f}"),
     ):
         if limit is None or high < limit:
             continue

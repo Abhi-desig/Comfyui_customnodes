@@ -357,6 +357,7 @@ def test_deadline_verdict_tight_when_p50_fits_but_p90_does_not(tmp_path):
         ({"max_wall_clock_s": 1000}, "will_not_finish", "max_wall_clock_s"),  # a run stops AT its limit
         ({"max_gpu_seconds": 500}, "will_not_finish", "max_gpu_seconds"),
         ({"max_judge_usd": 0.10}, "will_not_finish", "max_judge_usd"),  # 30 calls at $0.0192
+        ({"max_judge_usd": 0.40}, "tight", "max_judge_usd"),  # $0.58 is a high guess, so not certain
     ],
 )
 def test_a_budget_that_ends_the_run_early_is_in_the_verdict(tmp_path, budget, verdict, warning):
