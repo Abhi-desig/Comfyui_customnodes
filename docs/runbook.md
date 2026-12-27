@@ -173,8 +173,8 @@ then choose:
 - **`accept`: the image is good after all.** It becomes `saved`. Nothing is generated.
 - **`regenerate`: make it again.** The old result is cleared, the row goes back to
   `pending` with a full set of retries and a new seed, and the next run (§3) picks
-  it up. Workflows without a `KSampler` node get no new seed, so expect the same
-  image again: see "The manifest" in the README.
+  it up. A workflow whose only sampler is a custom one gets no new seed, so expect
+  the same image again: see "The manifest" in the README.
 
 ```bash
 # What is waiting, and why (failed checks, or the error)

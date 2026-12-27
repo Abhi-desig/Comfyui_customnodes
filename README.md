@@ -177,17 +177,15 @@ For a set of frames, add `kind: sequence` and `frame_count`.
   `inputs.prompt`. With neither, every check about the brief fails and the image
   waits for a person: `comfyctl preflight --manifest ...` warns about those rows
   (`manifest_brief`).
-- **`seed` and `inputs.prompt` only reach standard nodes.** The seed goes into the
-  first `KSampler` node. The prompt goes into the `CLIPTextEncode` node that feeds
-  that sampler's `positive` input.
+- **`seed` and `inputs.prompt` are written into the workflow for each row.** That is
+  certain for ComfyUI's own nodes and depends on the workflow for custom ones.
+  `comfyctl preflight --manifest ...` tells you before you pay for a night.
 
 | Workflow | What happens |
 |---|---|
-| Samples with something else (`KSamplerAdvanced`, `SamplerCustomAdvanced`, ...) | No new seed, and no error: a retry or `regenerate` sends the same seed again, so expect the same image. |
-| Has more than one `KSampler` | Only the first one gets the seed. |
-| `KSampler`, but no `CLIPTextEncode` behind `positive` | The prompt in the workflow file is used. The log says `prompt.no_positive_text_node`. |
-| No `KSampler`, but `CLIPTextEncode` nodes | The prompt goes into the first one in the file, which may be the negative prompt. Leave `inputs.prompt` out and use `inputs.brief`. |
-| Neither node | The workflow is sent as it is, so every row makes the same image. |
+| ComfyUI's own samplers, one or several (SD, SDXL with a refiner, Flux) | Every sampler that leads to the saved image gets the seed. The prompt goes into the positive text. |
+| A custom sampler | Its seed can't be changed. If a retry would make the same image again, a rejected image waits for a person instead. Preflight warns (`workflow_seed`). |
+| Two different texts combined, or a custom sampler or text node | Preflight fails (`manifest_prompt`) if a row has a `prompt`, because it can't tell which text to replace. In ComfyUI, title the right node `prompt` (one of ComfyUI's own text encoders, or its own text box feeding a custom node) and export the workflow again. |
 
 ## Will it finish? `comfyctl plan`
 
