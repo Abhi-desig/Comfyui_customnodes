@@ -42,6 +42,8 @@ class ComfyValidationError(RuntimeError):
 # How often await_outcome checks that ComfyUI still knows the prompt.
 _LOST_CHECK_S = 60.0
 
+_END_EVENTS = ("execution_success", "execution_error", "execution_interrupted")
+
 # ---------------------------------------------------------------- pure helpers
 
 
@@ -158,10 +160,29 @@ def outcome_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
     for startup reconciliation alike, so a failure keeps its real exception_type."""
     status = entry.get("status") or {}
     output_paths = _extract_output_paths(entry.get("outputs") or {})
+    gpu_seconds = _execution_seconds(status.get("messages"))
     if status.get("status_str") == "success":
-        return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=output_paths)
+        return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=output_paths, gpu_seconds=gpu_seconds)
     error = _error_from_history_messages(prompt_id, status.get("messages"))
-    return JobOutcome(prompt_id=prompt_id, succeeded=False, output_paths=output_paths, error=error)
+    return JobOutcome(
+        prompt_id=prompt_id, succeeded=False, output_paths=output_paths, error=error, gpu_seconds=gpu_seconds
+    )
+
+
+def _execution_seconds(messages: list[Any] | None) -> float | None:
+    """Time ComfyUI spent running the prompt, from its `(event, data)` status
+    messages (`timestamp` in epoch ms, the same in history and over the
+    websocket). None when either end is missing or the clock stepped back."""
+    stamps = {
+        msg[0]: msg[1].get("timestamp")
+        for msg in messages or []
+        if isinstance(msg, (list, tuple)) and len(msg) == 2 and isinstance(msg[1], dict)
+    }
+    start = stamps.get("execution_start")
+    end = next((stamps[e] for e in _END_EVENTS if e in stamps), None)
+    if start is None or end is None or end < start:
+        return None
+    return (end - start) / 1000.0
 
 
 def _error_from_history_messages(prompt_id: str, messages: list[Any] | None) -> ExecutionError:
@@ -270,6 +291,7 @@ class ComfyHTTP:
         self._in_flight: set[str] = set()
         self._results: dict[str, JobOutcome] = {}
         self._waiters: dict[str, asyncio.Event] = {}
+        self._starts: dict[str, dict[str, Any]] = {}  # execution_start payloads of running prompts
 
     # ------------------------------------------------------------- lifecycle
 
@@ -421,6 +443,7 @@ class ComfyHTTP:
             return result
         finally:
             self._waiters.pop(prompt_id, None)
+            self._starts.pop(prompt_id, None)
             self._in_flight.discard(prompt_id)
 
     async def queue_ids(self) -> set[str]:
@@ -553,6 +576,14 @@ class ComfyHTTP:
         if not prompt_id:
             return
 
+        if etype == "execution_start":
+            self._starts[prompt_id] = data
+            return
+        if etype not in _END_EVENTS:
+            return
+        # Not from history: ComfyUI writes that entry only after sending this event.
+        gpu_seconds = _execution_seconds([("execution_start", self._starts.pop(prompt_id, {})), (etype, data)])
+
         if etype == "execution_error":
             error = ExecutionError(
                 prompt_id=prompt_id,
@@ -562,13 +593,18 @@ class ComfyHTTP:
                 exception_type=data.get("exception_type", ""),
                 traceback=data.get("traceback", []) or [],
             )
-            await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False, error=error))
+            await self._resolve(
+                prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False, error=error, gpu_seconds=gpu_seconds)
+            )
         elif etype == "execution_success":
             entry = await self.history(prompt_id)
             paths = _extract_output_paths((entry or {}).get("outputs", {}))
-            await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=paths))
-        elif etype == "execution_interrupted":
-            await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False))
+            await self._resolve(
+                prompt_id,
+                JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=paths, gpu_seconds=gpu_seconds),
+            )
+        else:
+            await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False, gpu_seconds=gpu_seconds))
 
     async def _resolve(self, prompt_id: str, outcome: JobOutcome) -> None:
         self._results[prompt_id] = outcome

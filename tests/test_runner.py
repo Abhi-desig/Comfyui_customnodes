@@ -607,6 +607,77 @@ async def test_stop_during_a_frame_retry_delay_hands_the_claim_back_at_once(tmp_
         await store.close()
 
 
+# -------------------------------------------------------------- GPU seconds
+
+
+def _logged_gpu_seconds(store: SQLiteStore) -> list[float | None]:
+    rows = store._conn.execute("SELECT duration FROM run_log WHERE state='submitted' ORDER BY log_id")
+    return [r["duration"] for r in rows]
+
+
+async def test_queued_jobs_count_their_execution_time_not_their_wait(tmp_path):
+    """H14: 4 workers wait in ComfyUI's one queue. Counting submit-to-result
+    counted every wait too, and sequence frames were not counted at all."""
+    wf = _workflow_json(tmp_path)
+    assets = [Asset(id=f"a{i}", workflow=wf, seed=i) for i in range(6)]
+    assets.append(Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=wf, frame_count=3))
+    fc, comfy = await _make_comfy_pair(FakeComfyState(step_delay=0.03))
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=4)
+    try:
+        assert await asyncio.wait_for(runner.run(assets), timeout=30.0)
+        executed = [
+            (m[-1][1]["timestamp"] - m[0][1]["timestamp"]) / 1000
+            for m in (entry["status"]["messages"] for entry in fc._history.values())
+        ]
+        assert len(executed) == 9
+        assert runner._gpu_seconds == pytest.approx(sum(executed))
+        assert sorted(_logged_gpu_seconds(store)) == pytest.approx(sorted(executed))
+    finally:
+        await store.close()
+        await _teardown_comfy(fc, comfy)
+
+
+@pytest.mark.parametrize("kind", [AssetKind.SINGLE, AssetKind.SEQUENCE])
+async def test_failed_jobs_count_as_gpu_time_and_can_trip_the_budget(tmp_path, kind):
+    def out_of_memory_after_40s(prompt_id: str, _graph: dict[str, Any]) -> JobOutcome:
+        outcome = _oom(prompt_id)
+        outcome.gpu_seconds = 40.0
+        return outcome
+
+    comfy = _ScriptedComfy(out_of_memory_after_40s)
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    runner.config.budget = BudgetLimits(max_gpu_seconds=40.0)
+    _skip_backoff(runner)
+    asset = Asset(id="x", kind=kind, workflow=_workflow_json(tmp_path), frame_count=1)
+    try:
+        assert await asyncio.wait_for(runner.run([asset]), timeout=10.0) is False
+        assert comfy._n == 1  # stopped before the retry
+        assert _logged_gpu_seconds(store) == [40.0]
+    finally:
+        await store.close()
+
+
+async def test_jobs_with_no_measured_time_count_the_wall_time_they_waited_once(tmp_path):
+    """4 workers time out together on a hung ComfyUI: the budget must move, by
+    the 100 s that passed and not by 400. The planner gets no made-up sample."""
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db")
+    now = 100.0
+    runner._clock = lambda: now
+    try:
+        await store.load_batch([Asset(id="a0", workflow="w.json")])
+        rec = await store.claim_next()
+        await store.record_submission("a0", "p")
+        for _ in range(4):
+            await runner._count_gpu_time(rec, "p", None, t0=0.0)
+        assert runner._gpu_seconds == 100.0
+        now = 150.0
+        await runner._count_gpu_time(rec, "p", None, t0=120.0)
+        assert runner._gpu_seconds == 130.0
+        assert _logged_gpu_seconds(store) == [None]
+    finally:
+        await store.close()
+
+
 def _saves_all(prompt_id: str, _graph: dict[str, Any]) -> JobOutcome:
     return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=[f"{prompt_id}.png"])
 

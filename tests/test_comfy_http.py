@@ -20,6 +20,7 @@ from comfy_controller.adapters.comfy_http import (
     QueueEntry,
     _parse_queue_entries,
     graph_hash,
+    outcome_from_history,
     patch_graph,
     strip_preview_header,
 )
@@ -197,6 +198,40 @@ async def test_node_error_populates_execution_error(fake_comfy):
         assert outcome.error.exception_message == "node blew up"
     finally:
         await comfy.close()
+
+
+# ----------------------------------------------------------------- GPU seconds
+
+
+@pytest.mark.parametrize("fault", [Fault.SLOW, Fault.NODE_ERROR])
+async def test_gpu_seconds_are_the_execution_time_whichever_way_the_outcome_arrives(fake_comfy, fault):
+    """H14: two jobs queued together; the second one's wait behind the first is not GPU time."""
+    fc, base_url = fake_comfy
+    fc.state.fault, fc.state.slow_seconds = fault, 0.3
+    comfy = ComfyHTTP(base_url)
+    try:
+        ids = [await comfy.submit(SAMPLE_GRAPH, job_key=f"k{i}") for i in range(2)]
+        for pid in ids:
+            over_ws = await comfy.await_outcome(pid, timeout=5)
+            messages = fc._history[pid]["status"]["messages"]
+            executed = (messages[-1][1]["timestamp"] - messages[0][1]["timestamp"]) / 1000
+            assert over_ws.succeeded is (fault is Fault.SLOW)
+            assert over_ws.gpu_seconds == executed
+            assert outcome_from_history(pid, fc._history[pid]).gpu_seconds == executed
+        assert comfy._starts == {}
+    finally:
+        await comfy.close()
+
+
+async def test_gpu_seconds_of_an_interrupted_job_and_of_one_without_timestamps(comfy: ComfyHTTP):
+    await comfy._dispatch_event({"type": "execution_start", "data": {"prompt_id": "p", "timestamp": 1_000}})
+    await comfy._dispatch_event({"type": "execution_interrupted", "data": {"prompt_id": "p", "timestamp": 8_500}})
+    assert (await comfy.await_outcome("p", timeout=1)).gpu_seconds == 7.5
+
+    # Unknown is None, never 0: the runner must not read it as "no GPU used".
+    await comfy._dispatch_event({"type": "execution_interrupted", "data": {"prompt_id": "q", "timestamp": 8_500}})
+    assert (await comfy.await_outcome("q", timeout=1)).gpu_seconds is None
+    assert outcome_from_history("r", {"status": {"status_str": "success", "messages": []}}).gpu_seconds is None
 
 
 # ------------------------------------------------------------- rejected graphs

@@ -103,7 +103,7 @@ _MIGRATIONS: list[tuple[int, str]] = [
             prompt_id       TEXT,
             error_type      TEXT,
             verdict_summary TEXT,
-            duration        REAL
+            duration        REAL           -- GPU seconds of the job, on 'submitted' rows only
         );
         CREATE INDEX idx_run_log_asset ON run_log(asset_id);
         """,
@@ -404,6 +404,17 @@ class SQLiteStore:
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    async def record_gpu_seconds(self, asset_id: str, prompt_id: str, seconds: float) -> None:
+        """Put a job's real execution time on its own `submitted` row."""
+        await asyncio.to_thread(self._record_gpu_seconds_sync, asset_id, prompt_id, seconds)
+
+    def _record_gpu_seconds_sync(self, asset_id: str, prompt_id: str, seconds: float) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE run_log SET duration=? WHERE asset_id=? AND prompt_id=? AND state='submitted'",
+                (seconds, asset_id, prompt_id),
+            )
 
     async def transition(
         self,

@@ -128,6 +128,7 @@ class JobOutcome(BaseModel):
     succeeded: bool
     output_paths: list[str] = Field(default_factory=list)
     error: ExecutionError | None = None
+    gpu_seconds: float | None = None  # execution only, no queue wait; None = ComfyUI didn't say
 
 
 class HealthVerdict(str, enum.Enum):

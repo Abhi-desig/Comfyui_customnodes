@@ -409,6 +409,7 @@ class BatchRunner:
         self._done_count = 0
         self._milestones_hit: set[float] = set()
         self._gpu_seconds = 0.0
+        self._unmeasured_until = float("-inf")
         self._start_time = 0.0
         self._last_progress_at = 0.0
         self._stall_alerted = False
@@ -664,7 +665,6 @@ class BatchRunner:
                     seed = self._rng.getrandbits(32)
                     patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
 
-            t0 = self._clock()
             try:
                 prompt_id = await self.comfy.submit(patched, job_key)
             except ComfyValidationError as exc:
@@ -680,8 +680,6 @@ class BatchRunner:
             outcome = await self._await_outcome(record, prompt_id)
             if outcome is None:  # run stopped; claim handed back
                 return
-            async with self._stats_lock:
-                self._gpu_seconds += self._clock() - t0
             # Checkpoint: the submit/poll round-trip just completed, so this
             # worker is demonstrably not wedged, even mid-asset on a single
             # very long QC-repair round. See _maybe_touch_heartbeat.
@@ -737,6 +735,7 @@ class BatchRunner:
         out the timeout instead would let the heartbeat go stale and the
         dead-man's switch kill the box before the final sync.
         """
+        t0 = self._clock()
         wait = asyncio.ensure_future(
             self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
         )
@@ -758,16 +757,36 @@ class BatchRunner:
                 outcome.error = ExecutionError(
                     prompt_id=prompt_id, exception_type="NoOutput", exception_message=_NO_OUTPUT_MESSAGE
                 )
-            return outcome
         except asyncio.TimeoutError:
             await self._stop_job(prompt_id)
-            return JobOutcome(
+            outcome = JobOutcome(
                 prompt_id=prompt_id,
                 succeeded=False,
                 error=ExecutionError(
                     prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
                 ),
             )
+        await self._count_gpu_time(record, prompt_id, outcome.gpu_seconds, t0)
+        return outcome
+
+    async def _count_gpu_time(
+        self, record: AssetRecord, prompt_id: str, gpu_seconds: float | None, t0: float
+    ) -> None:
+        """Add one job, failed or not, to the GPU budget and to its run_log row.
+
+        With no measured time (a timeout, a lost prompt) the budget counts the
+        whole wait since `t0`, so it still trips on a ComfyUI that never answers.
+        One GPU: seconds several such jobs waited through together count once.
+        That is an upper bound, not a measurement, so it stays out of run_log.
+        """
+        async with self._stats_lock:
+            if gpu_seconds is None:
+                now = self._clock()
+                self._gpu_seconds += now - max(t0, self._unmeasured_until)
+                self._unmeasured_until = now
+                return
+            self._gpu_seconds += gpu_seconds
+        await self.store.record_gpu_seconds(record.asset.id, prompt_id, gpu_seconds)
 
     async def _stop_job(self, prompt_id: str) -> None:
         try:

@@ -21,6 +21,7 @@ import asyncio
 import base64
 import enum
 import json
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -299,8 +300,15 @@ class FakeComfy:
     async def _execute(self, job: _Job) -> None:
         cid, pid = job.client_id, job.prompt_id
         fault = self.state.fault if self.state.fault_active() else Fault.NONE
+        messages: list[tuple[str, dict[str, Any]]] = []
 
-        await self._send("execution_start", {"prompt_id": pid}, cid)
+        async def message(event: str, data: dict[str, Any]) -> None:
+            # Real ComfyUI's add_message: one timestamped payload, sent and kept in history.
+            data = {**data, "timestamp": int(time.time() * 1000)}
+            messages.append((event, data))
+            await self._send(event, data, cid)
+
+        await message("execution_start", {"prompt_id": pid})
         await self._send("executing", {"node": "1", "prompt_id": pid}, cid)
 
         if fault is Fault.SILENT_MIDWAY:
@@ -323,11 +331,10 @@ class FakeComfy:
             payload = {"prompt_id": pid, "node_id": "1", "node_type": "KSampler",
                        "exception_type": err[0], "exception_message": err[1],
                        "traceback": [], "current_inputs": {}, "current_outputs": []}
-            await self._send("execution_error", payload, cid)   # submitting client only
-            # Real ComfyUI keeps the error payload in the history entry's messages.
+            await message("execution_error", payload)   # submitting client only
             self._history[pid] = {"prompt": [], "outputs": {},
                                   "status": {"status_str": "error", "completed": False,
-                                             "messages": [["execution_error", payload]]}}
+                                             "messages": messages}}
             return
 
         if fault is Fault.NONE:
@@ -343,10 +350,10 @@ class FakeComfy:
                                      "subfolder": "", "type": "output"}]}}
         await self._send("executed", {"node": "9", "output": outputs["9"], "prompt_id": pid}, cid)
         await self._send("executing", {"node": None, "prompt_id": pid}, cid)
-        await self._send("execution_success", {"prompt_id": pid}, cid)
+        await message("execution_success", {"prompt_id": pid})
         self._history[pid] = {"prompt": [], "outputs": outputs,
                               "status": {"status_str": "success", "completed": True,
-                                         "messages": []}}
+                                         "messages": messages}}
         self.state.executed_count += 1
 
     def _write_output(self, filename: str) -> None:
