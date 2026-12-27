@@ -24,10 +24,14 @@
 #      mode. If you can't picture the exact defect a "fail" is pointing at,
 #      rewrite the question until you can.
 #
-#   2. VISUALLY VERIFIABLE. The judge only ever sees pixels -- never the
-#      brief, the campaign goal, or the brand guidelines document. A check
-#      that requires outside knowledge ("does this match Q3 positioning?")
-#      can't be answered from the image and will get inconsistent answers.
+#   2. VISUALLY VERIFIABLE. The judge sees the image and that asset's
+#      creative brief: `inputs.brief` in the manifest, or `inputs.prompt` if
+#      there is no brief (first 2000 characters). A plain-English brief works
+#      better than a prompt full of tags like "masterpiece, 8k". With neither,
+#      every check that asks about the brief fails and the asset is parked for
+#      a human. The judge never sees the campaign goal or the brand
+#      guidelines document. A check that requires that outside knowledge
+#      ("does this match Q3 positioning?") will get inconsistent answers.
 #      If outside knowledge is unavoidable, put it IN the question itself
 #      ("...clearly a university campus, not a generic office or home").
 #
