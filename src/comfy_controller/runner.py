@@ -33,7 +33,7 @@ from typing import Any, Callable
 
 import structlog
 
-from .adapters.comfy_http import ComfyValidationError, graph_hash, outcome_from_history, patch_graph
+from .adapters.comfy_http import ComfyValidationError, graph_hash, outcome_from_history, patch_graph, positive_text_nodes
 from .adapters.frame_consistency import FrameConsistencyChecker
 from .core.policy import CircuitBreaker, ErrorClassifier, RetryPolicy, DEFAULT_CLASSIFIER
 from .core.sequence import QCCompare, RegenerateFrame, SequenceRepairPlanner
@@ -227,31 +227,6 @@ def read_all_records(store: object) -> list[AssetRecord]:
     return [row_to_record(r) for r in rows]
 
 
-def _positive_prompt_node(graph: dict[str, Any], sampler_id: str) -> str | None:
-    """The CLIPTextEncode nearest upstream of the sampler's `positive` input,
-    seen through whatever sits between (ControlNet, guidance, reroute...).
-    None when that input leads to no such node."""
-
-    def links(node_id: str, only: str | None = None) -> list[str]:
-        inputs = (graph.get(node_id) or {}).get("inputs") or {}
-        if only is None and isinstance(inputs.get("positive"), list):
-            only = "positive"  # a node carrying both sides: stay on this one
-        return [
-            str(value[0]) for name, value in inputs.items()
-            if isinstance(value, list) and value and name != "negative" and only in (None, name)
-        ]
-
-    queue, seen = links(sampler_id, "positive"), set()
-    for node_id in queue:  # grows while we walk: breadth first
-        if node_id in seen or not isinstance(graph.get(node_id), dict):
-            continue
-        seen.add(node_id)
-        if graph[node_id].get("class_type") == "CLIPTextEncode":
-            return node_id
-        queue += links(node_id)
-    return None
-
-
 def _apply_qc_fix(
     graph: dict[str, Any],
     fix: FixProposal,
@@ -273,14 +248,9 @@ def _apply_qc_fix(
     sampler_id = next(
         (i for i, n in graph.items() if isinstance(n, dict) and n.get("class_type") == _KSAMPLER_CLASS_TYPE), None
     )
-    prompt_node = None  # patch_graph's default: the first CLIPTextEncode
-    if prompt_text is not None and sampler_id and "positive" in (graph[sampler_id].get("inputs") or {}):
-        prompt_node = _positive_prompt_node(graph, sampler_id)
-        if prompt_node is None:
-            # The first CLIPTextEncode could be the negative: leave the prompt alone.
-            log.warning("prompt.no_positive_text_node", asset_id=asset.id, workflow=asset.workflow)
-            prompt_text = None
-    patched = patch_graph(graph, seed=seed, prompt_text=prompt_text, prompt_node=prompt_node)
+    if prompt_text is not None and not positive_text_nodes(graph):
+        log.warning("prompt.no_positive_text_node", asset_id=asset.id, workflow=asset.workflow)
+    patched = patch_graph(graph, seed=seed, prompt_text=prompt_text)
 
     if fix.action in ("adjust_steps", "adjust_strength") and fix.delta is not None:
         if sampler_id is not None:

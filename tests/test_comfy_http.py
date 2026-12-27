@@ -29,7 +29,7 @@ from comfy_controller.testing.fake_comfy import FakeComfy, FakeComfyState, Fault
 SAMPLE_GRAPH: dict[str, Any] = {
     "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "model.safetensors"}},
     "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a cat", "clip": ["1", 1]}},
-    "3": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 20, "model": ["1", 0]}},
+    "3": {"class_type": "KSampler", "inputs": {"seed": 1, "steps": 20, "model": ["1", 0], "positive": ["2", 0]}},
     "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "ComfyUI", "images": ["3", 0]}},
 }
 
@@ -86,22 +86,6 @@ def test_patch_graph_leaves_unspecified_fields_alone():
     assert patched["9"]["inputs"]["filename_prefix"] == "ComfyUI"  # untouched
 
 
-def test_patch_graph_explicit_node_id_override_for_ambiguous_class_type():
-    graph = {
-        "10": {"class_type": "CLIPTextEncode", "inputs": {"text": "positive"}},
-        "11": {"class_type": "CLIPTextEncode", "inputs": {"text": "negative"}},
-    }
-    # Without an override, the first CLIPTextEncode found (by dict order) wins.
-    default_target = patch_graph(graph, prompt_text="new positive")
-    assert default_target["10"]["inputs"]["text"] == "new positive"
-    assert default_target["11"]["inputs"]["text"] == "negative"
-
-    # An explicit node id override reaches the other node instead.
-    overridden = patch_graph(graph, prompt_text="new negative", prompt_node="11")
-    assert overridden["10"]["inputs"]["text"] == "positive"
-    assert overridden["11"]["inputs"]["text"] == "new negative"
-
-
 def _node(class_type: str, **inputs: Any) -> dict[str, Any]:
     return {"class_type": class_type, "inputs": inputs}
 
@@ -129,6 +113,54 @@ def test_seed_reaches_every_core_node_that_adds_noise(graph, seeds):
     patched = patch_graph(graph, seed=50)
     changed = {i: n["inputs"] for i, n in patched.items() if n != graph[i]}
     assert {i: inputs.get("noise_seed", inputs.get("seed")) for i, inputs in changed.items()} == seeds
+
+
+def _text(text: str) -> dict[str, Any]:
+    return _node("CLIPTextEncode", text=text, clip=["1", 1])
+
+
+_FLUX = {
+    "s": _node("SamplerCustomAdvanced", noise=["n", 0], guider=["g", 0], latent_image=["l", 0]),
+    "l": _node("EmptyLatentImage"), "n": _node("RandomNoise", noise_seed=1),
+}
+
+
+@pytest.mark.parametrize(
+    ("graph", "changed"),
+    [
+        ({**_FLUX, "g": _node("BasicGuider", model=["m", 0], conditioning=["f", 0]),
+          "f": _node("FluxGuidance", conditioning=["+", 0], guidance=3.5)}, ["+"]),
+        ({**_FLUX, "g": _node("CFGGuider", negative=["-", 0], positive=["+", 0])}, ["+"]),
+        ({**_FLUX, "g": _node("BasicGuider", conditioning=["e", 0]),
+          "e": _node("CLIPTextEncodeFlux", clip_l="old", t5xxl="old", guidance=3.5)}, ["e"]),
+        ({"s": _node("KSamplerAdvanced", negative=["-", 0], positive=["e", 0]),
+          "e": _node("CLIPTextEncodeSDXL", text_g="old", text_l="old")}, ["e"]),
+        ({"s": _node("SamplerCustom", negative=["-", 0], positive=["e", 0]),
+          "e": _node("CLIPTextEncodeSD3", clip_l="old", clip_g="old", t5xxl="old")}, ["e"]),
+        # SDXL base, then a refiner, listed first, with its own copy of the text.
+        ({"r": _node("KSamplerAdvanced", positive=["re", 0], negative=["-", 0], latent_image=["s", 0]),
+          "re": _node("CLIPTextEncodeSDXLRefiner", text="old"),
+          "s": _node("KSamplerAdvanced", positive=["+", 0], negative=["-", 0])}, ["+", "re"]),
+        # A detail pass with its own text keeps it.
+        ({"r": _node("KSampler", positive=["d", 0], negative=["-", 0], latent_image=["v", 0]), "d": _text("sharp face"),
+          "v": _node("VAEEncode", pixels=["w", 0]), "w": _node("VAEDecode", samples=["s", 0]),
+          "s": _node("KSampler", positive=["+", 0], negative=["-", 0])}, ["+"]),
+        # Not certain, so nothing changes.
+        ({"s": _node("KSampler", positive=["c", 0], negative=["-", 0]), "d": _text("studio light"),
+          "c": _node("ConditioningCombine", conditioning_1=["+", 0], conditioning_2=["d", 0])}, []),
+        ({"s": _node("KSampler", positive=["+", 0]), "p": _node("KSampler", positive=["d", 0]), "d": _text("other")}, []),
+        ({**_FLUX, "g": _node("SomeCustomGuider", negative=["-", 0])}, []),
+        ({"s": _node("SomeCustomSampler", positive=["+", 0], negative=["-", 0])}, []),
+        ({}, []),
+    ],
+)
+def test_prompt_reaches_the_positive_text_of_the_core_samplers(graph, changed):
+    """L-i: without a KSampler it went to the first CLIPTextEncode, here the negative prompt."""
+    graph = {"-": _text("blurry"), "+": _text("old"), **graph}
+    patched = patch_graph(graph, prompt_text="NEW")
+    assert sorted(i for i, n in patched.items() if n != graph[i]) == sorted(changed)
+    for node_id in changed:
+        assert "old" not in patched[node_id]["inputs"].values()
 
 
 def test_graph_hash_stable_and_order_independent():

@@ -1387,12 +1387,12 @@ def _clip(text: str) -> dict[str, Any]:
         # ControlNet carries both sides, FluxGuidance only one.
         (["7", 0], {"7": {"class_type": "ControlNetApplyAdvanced", "inputs": {"negative": ["4", 0], "positive": ["6", 0]}}}, "6"),
         (["7", 0], {"7": {"class_type": "FluxGuidance", "inputs": {"guidance": 3.5, "conditioning": ["6", 0]}}}, "6"),
-        # Nothing to find: a loop, a missing node, a custom text encoder.
+        (["7", 0], {"7": {"class_type": "CLIPTextEncodeSDXL", "inputs": {"text_g": "a", "clip": ["1", 1]}}}, "7"),
+        # Nothing to find: a loop, a missing node, a custom text encoder, no link at all.
         (["7", 0], {"7": {"class_type": "Reroute", "inputs": {"": ["7", 0]}}}, None),
         (["99", 0], {}, None),
-        (["7", 0], {"7": {"class_type": "CLIPTextEncodeSDXL", "inputs": {"text_g": "a", "clip": ["1", 1]}}}, None),
-        # No `positive` input at all: the first text node, as before.
-        (None, {}, "4"),
+        (["7", 0], {"7": {"class_type": "SomeTextEncoder", "inputs": {"text": "a", "clip": ["1", 1]}}}, None),
+        (None, {}, None),
     ],
 )
 def test_prompt_lands_in_the_samplers_positive_node(positive, between, patched_node):
@@ -1402,7 +1402,7 @@ def test_prompt_lands_in_the_samplers_positive_node(positive, between, patched_n
     graph = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {}}, "3": {"class_type": "KSampler", "inputs": inputs},
              "4": _clip("blurry"), "6": _clip("a chair"), **between}
     patched = _apply_qc_fix(graph, FixProposal(), asset=Asset(id="a", workflow="w", inputs={"prompt": "NEW"}), seed=5)
-    assert [i for i, n in patched.items() if n["inputs"].get("text") == "NEW"] == ([patched_node] if patched_node else [])
+    assert [i for i, n in patched.items() if "NEW" in n["inputs"].values()] == ([patched_node] if patched_node else [])
     assert patched["3"]["inputs"]["seed"] == 5
 
 

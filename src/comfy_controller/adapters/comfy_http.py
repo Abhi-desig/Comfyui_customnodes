@@ -22,7 +22,7 @@ import copy
 import hashlib
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -108,22 +108,90 @@ def seed_inputs(graph: dict[str, Any]) -> list[tuple[str, str]]:
     ]
 
 
+# The input that leads each core sampler to its positive conditioning.
+_SAMPLERS = {
+    "KSampler": "positive", "KSamplerAdvanced": "positive", "SamplerCustom": "positive",
+    "SamplerCustomAdvanced": "guider",
+}
+# Core text encoders (nodes.py, comfy_extras/nodes_{clip_sdxl,flux,sd3}.py) and their text inputs.
+_TEXT_INPUTS = {
+    "CLIPTextEncode": ("text",), "CLIPTextEncodeSDXL": ("text_g", "text_l"), "CLIPTextEncodeSDXLRefiner": ("text",),
+    "CLIPTextEncodeFlux": ("clip_l", "t5xxl"), "CLIPTextEncodeSD3": ("clip_l", "clip_g", "t5xxl"),
+}
+
+
+def _links(node: dict[str, Any]) -> dict[str, str]:
+    """Input name -> id of the node it is linked to."""
+    return {name: str(v[0]) for name, v in (node.get("inputs") or {}).items() if isinstance(v, list) and v}
+
+
+def _conditioning_sources(node: dict[str, Any]) -> list[str]:
+    if node["class_type"] in _TEXT_INPUTS or node["class_type"] in _SAMPLERS:
+        return []  # found it, or walked into another sampler's image
+    links = _links(node)
+    if "positive" in links:  # a node carrying both sides (ControlNet, CFGGuider): stay on this one
+        return [links["positive"]]
+    # Core names: conditioning, conditioning_to, cond1... Anything else (a reroute): every way but the negative.
+    named = [i for name, i in links.items() if name.startswith("cond")]
+    return named or [i for name, i in links.items() if name != "negative"]
+
+
+def _upstream(
+    graph: dict[str, Any], start: str | None, sources: Callable[[dict[str, Any]], Iterable[str]]
+) -> list[str]:
+    queue, seen = [start], []
+    for node_id in queue:  # grows while we walk
+        node = graph.get(node_id)
+        if node_id not in seen and isinstance(node, dict) and node.get("class_type"):
+            seen.append(node_id)
+            queue += sources(node)
+    return seen
+
+
+def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
+    """The text encoders holding the workflow's positive prompt, or [] when
+    that isn't certain: then nothing may be overwritten, since the wrong node
+    could be the negative prompt.
+
+    It is the text behind the sampler that starts the image (none of its
+    latent comes from another sampler), plus every later sampler's encoder
+    holding the same text, such as an SDXL refiner's. A later pass with its own
+    text keeps it. Two different texts, combined or in parallel, are not certain.
+    """
+    samplers = {i: n for i, n in graph.items() if isinstance(n, dict) and n.get("class_type") in _SAMPLERS}
+
+    def texts(node_id: str) -> set[str]:
+        node = graph[node_id]
+        return {str((node.get("inputs") or {}).get(name)) for name in _TEXT_INPUTS[node["class_type"]]}
+
+    encoders = {
+        i: [e for e in _upstream(graph, _links(n).get(_SAMPLERS[n["class_type"]]), _conditioning_sources)
+            if graph[e]["class_type"] in _TEXT_INPUTS]
+        for i, n in samplers.items()
+    }
+    first = [
+        i for i, n in samplers.items()
+        if samplers.keys().isdisjoint(_upstream(graph, _links(n).get("latent_image"), lambda n: _links(n).values()))
+    ]
+    main = [e for i in first for e in encoders[i]]
+    if not all(encoders[i] for i in first) or any(texts(e) != texts(main[0]) for e in main):
+        return []
+    return list(dict.fromkeys(e for found in encoders.values() for e in found if main and texts(e) == texts(main[0])))
+
+
 def patch_graph(
     graph: dict[str, Any],
     *,
     seed: int | None = None,
     prompt_text: str | None = None,
     filename_prefix: str | None = None,
-    prompt_node: str | None = None,
     filename_prefix_node: str | None = None,
 ) -> dict[str, Any]:
     """Return a patched deep copy of an API-format graph. Never mutates `graph`.
 
     Each of `seed` / `prompt_text` / `filename_prefix` is applied only when
-    given (None = leave alone). `seed_inputs` says where the seed goes. The
-    prompt goes to the first CLIPTextEncode unless `prompt_node` names an
-    explicit node id — needed the moment a graph has more than one, e.g.
-    separate positive/negative CLIPTextEncode nodes.
+    given (None = leave alone). `seed_inputs` and `positive_text_nodes` say
+    where the first two go; the prompt fills every text input of its nodes.
 
     `filename_prefix` is the exception: it is applied to EVERY `SaveImage`
     node (unless `filename_prefix_node` names one explicitly). A graph that
@@ -133,15 +201,6 @@ def patch_graph(
     job_key glob. It is validated by `validate_filename_prefix` first.
     """
     patched = copy.deepcopy(graph)
-
-    def _target(class_type: str, override: str | None) -> dict[str, Any] | None:
-        if override is not None:
-            node = patched.get(override)
-            return node if isinstance(node, dict) else None
-        for node in patched.values():
-            if isinstance(node, dict) and node.get("class_type") == class_type:
-                return node
-        return None
 
     def _targets(class_type: str, override: str | None) -> list[dict[str, Any]]:
         if override is not None:
@@ -163,9 +222,9 @@ def patch_graph(
             inputs[name] = seed + originals.index(original)
 
     if prompt_text is not None:
-        node = _target("CLIPTextEncode", prompt_node)
-        if node is not None:
-            node.setdefault("inputs", {})["text"] = prompt_text
+        for node_id in positive_text_nodes(patched):
+            node = patched[node_id]
+            node.setdefault("inputs", {}).update(dict.fromkeys(_TEXT_INPUTS[node["class_type"]], prompt_text))
 
     if filename_prefix is not None:
         validate_filename_prefix(filename_prefix)
