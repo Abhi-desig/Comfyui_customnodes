@@ -177,6 +177,52 @@ def test_approval_of_a_model_not_in_this_run_is_kept(tmp_path: Path, capsys: pyt
     assert "still approves claude-old" in capsys.readouterr().out
 
 
+def test_an_approval_is_never_removed_without_yes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path)
+    assert s.run(FakeClient(s.truth), "--yes") == 0
+    approval = s.out.read_text()
+    flipped = s.labels.read_text().replace("pass,pass", "pass,fail")  # now both models miss 5 bad images
+    s.labels.write_text(flipped)
+
+    assert s.run(FakeClient(s.truth)) == 1  # every answer is saved, so nothing needs buying
+    assert s.out.read_text() == approval
+    assert "anatomy_correct: NOT GOOD ENOUGH" in (out := capsys.readouterr().out) and "Add --yes to remove" in out
+
+    assert s.run(FakeClient(s.truth), "--yes") == 1
+    assert not s.out.exists()
+    assert f"Deleted {s.out}: it approved {CHEAP}, which fell short here (anatomy_correct: NOT GOOD" in capsys.readouterr().out
+
+
+def test_a_dearer_model_does_not_replace_an_approval_without_yes(tmp_path: Path) -> None:
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+    s.run(FakeClient(s.truth, blind=(CHEAP,)), "--yes")  # buys the answers
+    assert yaml.safe_load(s.out.read_text())["model"] == DEAR
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+
+    assert s.run(FakeClient(s.truth)) == 1
+
+    assert yaml.safe_load(s.out.read_text()) == {"model": CHEAP}
+
+
+@pytest.mark.parametrize("trial", ["5 rows", "--target 0.1", "no good images"])
+def test_too_few_images_never_remove_an_approval(tmp_path: Path, capsys: pytest.CaptureFixture[str], trial: str) -> None:
+    s = Setup(tmp_path)
+    assert s.run(FakeClient(s.truth), "--yes") == 0
+    approval = s.out.read_text()
+    rows = s.labels.read_text().splitlines()
+    if trial == "5 rows":
+        s.labels.write_text("\n".join(rows[:6]))
+    elif trial == "no good images":
+        s.labels.write_text("\n".join(rows[:-5]))
+    target = ["--target", "0.1"] if trial == "--target 0.1" else []
+
+    for yes in ([], ["--yes"]):
+        assert s.run(FakeClient(s.truth), *target, *yes) == 1
+        assert s.out.read_text() == approval
+        assert "too few images to say anything against it" in capsys.readouterr().out
+
+
 def test_disproved_approval_is_deleted_even_if_another_model_has_a_gap(tmp_path: Path) -> None:
     s = Setup(tmp_path)
     s.out.write_text(yaml.safe_dump({"model": CHEAP}))

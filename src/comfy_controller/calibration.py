@@ -299,7 +299,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     }
 
     chosen = blocked = None
-    disproved = set()
+    ruled_out: dict[str, list[str]] = {}  # model -> what this run proves against it; can be nothing
     for model in models:  # cheapest first
         # A cheaper model is measured together with the rubric's own, because that is how it will be used.
         second_model = rubric.model if rubric.votes_first(model) else None
@@ -346,10 +346,15 @@ def run(args: argparse.Namespace, client: Any) -> int:
             print(f"  against ${alone:.4f} for {second_model} alone. {'OK' if saves else 'NOT WORTH IT'}")
         # Out for good if it falls short even in the best case: one refused image can't hide that.
         best = [measure(check, best_case) for check in checks]
-        accurate = not any(problem_with(r["missed"], r["human_failures"], args.target) for r in best)
-        if not (accurate and saves):
-            disproved.add(model)
-        if chosen or blocked or model in disproved:
+        problems = [(check, r, problem_with(r["missed"], r["human_failures"], args.target)) for check, r in zip(checks, best)]
+        if any(problem for *_, problem in problems) or not saves:
+            # Too few images to tell is a reason not to approve a model, but says nothing against it.
+            enough = failures_needed(args.target)
+            proof = [f"{check}: {problem}" for check, r, problem in problems if problem and r["human_failures"] >= enough]
+            if good and not saves:
+                proof.append(f"it sends {good_sent_on} of {good} all-good images on: NOT WORTH IT")
+            ruled_out[model] = proof
+        if chosen or blocked or model in ruled_out:
             continue
         # Refused images are often the hard ones, so numbers without them flatter the model.
         if unanswered:
@@ -365,18 +370,27 @@ def run(args: argparse.Namespace, client: Any) -> int:
             print("No model was approved. Run the same command again, or remove those rows if they keep failing.")
         else:
             print("\nNo model is OK on everything above. No model was approved.")
-        if out.exists():
-            try:
-                approved = yaml.safe_load(out.read_text())["model"]
-            except (ValueError, TypeError, KeyError, yaml.YAMLError):
-                approved = None
-            if not isinstance(approved, str):
-                print(f"{out} can't be read, so the judge ignores it.")
-            elif approved in disproved:
-                out.unlink()
-                print(f"Deleted {out}: it approved {approved}, which this run does not support.")
-            else:
-                print(f"{out} still approves {approved}, which this run did not test completely.")
+    try:
+        approved = yaml.safe_load(out.read_text())["model"] if out.exists() else None
+    except (ValueError, TypeError, KeyError, yaml.YAMLError):
+        approved = ""
+    # Approving a dearer model would take the approval of this one away just the same.
+    if approved in models and approved in ruled_out and (not chosen or models.index(approved) < models.index(chosen[0])):
+        if not ruled_out[approved]:
+            print(f"{out} still approves {approved}: this run has too few images to say anything against it. Nothing was changed.")
+            return 1
+        reasons = "; ".join(ruled_out[approved])
+        if not args.yes:
+            print(f"{out} still approves {approved}, but it fell short here ({reasons}). Add --yes to remove that approval.")
+            return 1
+        out.unlink()
+        print(f"Deleted {out}: it approved {approved}, which fell short here ({reasons}).")
+    elif not chosen and approved is not None:
+        if approved and isinstance(approved, str):
+            print(f"{out} still approves {approved}, which this run did not test completely.")
+        else:
+            print(f"{out} can't be read, so the judge ignores it.")
+    if not chosen:
         return 1
     model, second_model, count, rows = chosen
     result = {
@@ -400,7 +414,7 @@ def main(argv: list[str] | None = None, *, client: Any = None) -> int:
     p.add_argument("--rubric", type=Path, default=Path("config/rubric.yaml"))
     p.add_argument("--models", nargs="+", help="models to compare (default: the two named in the rubric)")
     p.add_argument("--target", type=float, default=0.15, help="highest acceptable miss rate (default: 0.15)")
-    p.add_argument("--yes", action="store_true", help="go ahead and spend the estimated amount")
+    p.add_argument("--yes", action="store_true", help="go ahead: spend the estimated amount, and remove an approval that fell short")
     try:
         return run(p.parse_args(argv), client)
     except (CalibrationError, ConfigError, OSError) as exc:

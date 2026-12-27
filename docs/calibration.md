@@ -139,10 +139,13 @@ Run it again. If the same images keep failing
 A missing answer can't protect a model that is already out: if it would fall
 short even with every missing answer right, it counts as not good enough.
 
-If no model is approved, and an existing file approves a model that fell short
-this time, the file is deleted: that approval no longer holds. This
-also happens when the new CSV simply has too few images, so don't use `--yes`
-with a small trial CSV. To get the file back, run again with the full CSV;
+**An approval you already have** is only taken away when this run proves
+something against that model: a row says NOT GOOD ENOUGH, or it says NOT WORTH
+IT. With `--yes` the file is then deleted and the command says why (a dearer
+model that is OK gets a new file). Without `--yes` it only tells you.
+CAN'T TELL, or a CSV without all-good images, never removes an approval, so
+trying a small CSV is safe. Do keep `--yes` for the full CSV: a few images can
+look like proof by bad luck. To get a file back, run again with the full CSV;
 its answers are saved, so that is free.
 
 ## 5. After a model is approved
