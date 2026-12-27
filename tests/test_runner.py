@@ -1167,6 +1167,30 @@ async def test_a_test_job_that_dies_unexpectedly_does_not_block_its_workflow(tmp
         await store.close()
 
 
+async def test_a_row_that_cannot_be_finished_crashes_the_run_and_the_next_one_recovers_it(tmp_path):
+    """The failed write was swallowed, so the row stayed claimed and the idle
+    workers waited for it all night, with a fresh heartbeat."""
+    asset = Asset(id="a0", workflow=_workflow_json(tmp_path))
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db")
+
+    async def locked(*_args: Any, **_kwargs: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    store.record_submission = store.transition = locked
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            await asyncio.wait_for(runner.run([asset]), timeout=5.0)
+    finally:
+        await store.close()
+
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db")
+    try:
+        assert await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert await store.summary() == {AssetState.SAVED: 1}
+    finally:
+        await store.close()
+
+
 async def test_spent_budget_ends_a_breaker_wait_with_one_alert(tmp_path):
     """The breaker wait only looked at the stop event, so a run past its
     wall-clock limit sat out the whole cooldown (minutes to hours) on a paid box."""

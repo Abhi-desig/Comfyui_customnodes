@@ -545,21 +545,22 @@ class BatchRunner:
                 log.exception("worker.unhandled_exception", asset_id=record.asset.id, worker=worker_id)
                 # If this was the breaker's one test job, everyone else waits for its result.
                 self.breaker.record_failure(record.asset.workflow, ErrorClass.UNKNOWN)
-                with contextlib.suppress(Exception):
-                    terminal = (
-                        AssetState.PARKED_APPROVAL
-                        if record.asset.kind is AssetKind.SEQUENCE
-                        else AssetState.SKIPPED_REVIEW
-                    )
-                    await self.store.transition(
-                        record.asset.id,
-                        terminal,
-                        error=ExecutionError(
-                            prompt_id=record.comfy_prompt_id or "",
-                            exception_type=type(exc).__name__,
-                            exception_message=str(exc),
-                        ),
-                    )
+                # Not suppressed: a row left claimed would keep the other workers
+                # waiting for it all night. A crash restarts and recovers it.
+                terminal = (
+                    AssetState.PARKED_APPROVAL
+                    if record.asset.kind is AssetKind.SEQUENCE
+                    else AssetState.SKIPPED_REVIEW
+                )
+                await self.store.transition(
+                    record.asset.id,
+                    terminal,
+                    error=ExecutionError(
+                        prompt_id=record.comfy_prompt_id or "",
+                        exception_type=type(exc).__name__,
+                        exception_message=str(exc),
+                    ),
+                )
                 await self._mark_progress_and_check_milestones()
 
     # --------------------------------------------------------------- job_key
