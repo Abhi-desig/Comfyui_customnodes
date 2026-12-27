@@ -66,6 +66,12 @@ _MAX_SAMPLER_STEPS = 150
 # Larger than any frame_count, so frame i's retry seed is never another frame's first seed.
 _FRAME_RESEED_STEP = 1_000_003
 
+# Waits before each end-of-run pass over JUDGE_UNAVAILABLE rows. Short: the GPU
+# box is idle and billing by then. A pass ends after this many rows in a row go
+# unanswered, because each one costs the judge's own retries.
+_REJUDGE_DELAYS_S = (0.0, 30.0, 120.0)
+_REJUDGE_MAX_MISSES = 3
+
 # `rewrite_slot` free text: the only judge output that reaches a generation
 # prompt at all. models.py calls it "a fixed template" and rubric.yaml calls
 # the slot allowlist "the prompt-injection envelope", so the text must be a
@@ -455,6 +461,7 @@ class BatchRunner:
             # them, and a coroutine still writing to a store the caller is
             # about to close. Stop and drain them all before propagating.
             await asyncio.gather(*workers)
+            await self._rejudge_unavailable()  # before the stop event below, which it obeys
         except BaseException:
             self._stop_event.set()
             for worker in workers:
@@ -879,7 +886,11 @@ class BatchRunner:
         )
         await self._safe_notify(self.notifier.alert, "Output unreadable", f"{asset.id}: {detail}")
 
-    async def _judge_or_park(self, asset: Asset, output_paths: list[str], *, prompt_id: str) -> QCVerdict | None:
+    async def _judge_or_park(
+        self, asset: Asset, output_paths: list[str], *, prompt_id: str, all_paths: list[str] | None = None
+    ) -> QCVerdict | None:
+        """`all_paths`: every output to keep if the judge is down, when judging
+        only one of them, so `_rejudge_unavailable` can finish the job."""
         resolved = self.resolve_output_paths(output_paths)
 
         problems = self._unreadable_outputs(resolved)
@@ -896,7 +907,7 @@ class BatchRunner:
                 asset.id,
                 AssetState.JUDGE_UNAVAILABLE,
                 error=ExecutionError(prompt_id=prompt_id, exception_type="JudgeUnavailable", exception_message=str(exc)),
-                output_paths=output_paths,
+                output_paths=all_paths or output_paths,
             )
             await self._safe_notify(self.notifier.alert, "Judge unavailable", f"{asset.id}: {exc}")
             return None
@@ -909,6 +920,56 @@ class BatchRunner:
                 asset, output_paths, [f"{type(exc).__name__}: {exc}"], prompt_id=prompt_id
             )
             return None
+
+    async def _rejudge_unavailable(self) -> None:
+        """Judge the images a Claude outage left unjudged, from the files
+        already on disk. Nothing is generated here, so an image that now fails
+        goes to a person. Rows still unanswered stay JUDGE_UNAVAILABLE."""
+        tried: Counter[str] = Counter()
+        for delay in _REJUDGE_DELAYS_S:
+            rows = [
+                r for r in read_all_records(self.store)
+                if r.state is AssetState.JUDGE_UNAVAILABLE and r.output_paths
+                # Sequence rows from before all frames were kept can't be finished.
+                and (r.asset.kind is AssetKind.SINGLE or len(r.output_paths) == r.asset.frame_count)
+            ]
+            if not rows:
+                return
+            await self._sleep_unless_stopped(delay)
+            misses = 0
+            for rec in sorted(rows, key=lambda r: tried[r.asset.id]):  # untried ones first
+                if misses >= _REJUDGE_MAX_MISSES:
+                    break
+                halt = await self._halt_reason()
+                if halt is not None:
+                    log.warning("rejudge.halted", reason=halt, remaining=len(rows))
+                    return
+                await self._maybe_touch_heartbeat()
+                tried[rec.asset.id] += 1
+                try:
+                    answered = await self._rejudge(rec)
+                except Exception:  # noqa: BLE001 - one bad row must not cost the morning report
+                    log.exception("rejudge.failed", asset_id=rec.asset.id)
+                    answered = False
+                misses = 0 if answered else misses + 1
+
+    async def _rejudge(self, rec: AssetRecord) -> bool:
+        asset, paths = rec.asset, rec.output_paths
+        is_sequence = asset.kind is AssetKind.SEQUENCE
+        passed = True
+        for group in [[p] for p in paths] if is_sequence else [paths]:
+            verdict = await self._judge_or_park(asset, group, prompt_id=rec.comfy_prompt_id or "", all_paths=paths)
+            if verdict is None:
+                return False
+            if not verdict.passed:
+                passed = False
+                break
+        if passed and is_sequence and self.frame_consistency is not None and len(paths) >= 2:
+            passed = not self._check_sequence_consistency(asset, dict(enumerate(paths)), len(paths))
+        await self.store.transition(
+            asset.id, AssetState.SAVED if passed else AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=paths
+        )
+        return True
 
     # -------------------------------------------------------------- sequences
 
@@ -1018,10 +1079,13 @@ class BatchRunner:
             if not await generate_frame(i):
                 return
 
+        def all_frames() -> list[str]:
+            return [frame_paths[i] for i in range(frame_count)]
+
         failed_checks: defaultdict[int, Counter[str]] = defaultdict(Counter)  # per frame
         failed_frames = set()
         for i in range(frame_count):
-            verdict = await self._judge_or_park(asset, [frame_paths[i]], prompt_id="")
+            verdict = await self._judge_or_park(asset, [frame_paths[i]], prompt_id="", all_paths=all_frames())
             if verdict is None:
                 return
             if not verdict.passed:
@@ -1041,13 +1105,13 @@ class BatchRunner:
             plan = self.seq_planner.plan(frame_count, failed_frames, attempt_counts)
             if plan.outcome == "fixed":
                 await self.store.transition(
-                    asset.id, AssetState.SAVED, output_paths=[frame_paths[i] for i in range(frame_count)]
+                    asset.id, AssetState.SAVED, output_paths=all_frames()
                 )
                 await self._mark_progress_and_check_milestones()
                 return
             if plan.outcome == "parked":
                 await self.store.transition(
-                    asset.id, AssetState.PARKED_APPROVAL, output_paths=[frame_paths[i] for i in range(frame_count)]
+                    asset.id, AssetState.PARKED_APPROVAL, output_paths=all_frames()
                 )
                 await self._mark_progress_and_check_milestones()
                 return
@@ -1059,7 +1123,9 @@ class BatchRunner:
                     if not await generate_frame(step.frame_index):
                         return
                 elif isinstance(step, QCCompare):
-                    verdict = await self._judge_or_park(asset, [frame_paths[step.frame_index]], prompt_id="")
+                    verdict = await self._judge_or_park(
+                        asset, [frame_paths[step.frame_index]], prompt_id="", all_paths=all_frames()
+                    )
                     if verdict is None:
                         return
                     if not verdict.passed:
@@ -1068,7 +1134,7 @@ class BatchRunner:
                             repeated.exception_message = f"frame {step.frame_index} {repeated.exception_message}"
                             await self.store.transition(
                                 asset.id, AssetState.PARKED_APPROVAL, error=repeated, verdict=verdict,
-                                output_paths=[frame_paths[i] for i in range(frame_count)],
+                                output_paths=all_frames(),
                             )
                             await self._mark_progress_and_check_milestones()
                             return

@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 import pytest
 
+from comfy_controller import runner as runner_module
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.sqlite_store import SQLiteStore
 from comfy_controller.adapters.comfy_http import ComfyHTTP
@@ -319,13 +320,15 @@ async def test_judge_fails_then_fix_applied_then_passes(tmp_path):
 # --------------------------------------------------------------- judge unavailable
 
 
-async def test_judge_unavailable_is_not_saved_and_not_dropped(tmp_path):
+async def test_judge_unavailable_is_not_saved_and_not_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0, 0.0))
     wf = _workflow_json(tmp_path)
     assets = [Asset(id="a0", workflow=wf)]
 
     fc, comfy = await _make_comfy_pair(FakeComfyState(fault=Fault.NONE))
     judge = FakeJudge()
-    judge.queue_unavailable("simulated 529")
+    for _ in range(3):  # once in the run, twice in the end-of-run passes
+        judge.queue_unavailable("simulated 529")
 
     runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
     try:
@@ -337,6 +340,63 @@ async def test_judge_unavailable_is_not_saved_and_not_dropped(tmp_path):
     finally:
         await store.close()
         await _teardown_comfy(fc, comfy)
+
+
+@pytest.mark.parametrize("kind", list(AssetKind))
+@pytest.mark.parametrize("passes", [True, False])
+async def test_short_judge_outage_is_rejudged_from_disk_before_the_report(tmp_path, kind, passes):
+    """M9: one failed Claude call marked an asset JUDGE_UNAVAILABLE for good."""
+    judge = FakeJudge()
+    judge.queue_unavailable()
+    judge.queue_unavailable()  # still down on the first end-of-run pass
+    if kind is AssetKind.SEQUENCE:
+        judge.queue_pass()  # frame 0
+    if not passes:
+        judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    slept = _skip_backoff(runner)
+    reports: list[dict[AssetState, int]] = []
+
+    async def morning_report(summary, _records) -> None:
+        reports.append(summary)
+
+    runner.notifier.morning_report = morning_report
+    try:
+        asset = Asset(id="a0", kind=kind, workflow=_workflow_json(tmp_path), frame_count=2)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert reports == [{AssetState.SAVED if passes else AssetState.PARKED_APPROVAL: 1}]
+        frames = 2 if kind is AssetKind.SEQUENCE else 1
+        assert comfy._n == frames  # judged from disk, never generated again
+        assert len(read_all_records(store)[0].output_paths) == frames
+        assert 30.0 in slept
+    finally:
+        await store.close()
+
+
+async def test_judge_still_down_ends_each_pass_early_and_obeys_a_stop(tmp_path, monkeypatch):
+    """M9: with Claude still down, hundreds of rows must not each sit through
+    the judge's own retries while the GPU box bills."""
+    async def rejudge_calls(name: str, delays: tuple[float, ...]) -> int:
+        monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", delays)
+        judge = FakeJudge()
+        for _ in range(100):
+            judge.queue_unavailable()
+        runner, store = _make_runner(_ScriptedComfy(_saves_all), judge, tmp_path / name)
+        wf = _workflow_json(tmp_path)
+        if delays[0]:
+            asyncio.get_running_loop().call_later(0.5, runner.request_stop)
+        try:
+            await asyncio.wait_for(runner.run([Asset(id=f"a{i}", workflow=wf) for i in range(8)]), timeout=10.0)
+            assert await store.summary() == {AssetState.JUDGE_UNAVAILABLE: 8}
+        finally:
+            await store.close()
+        rejudged = [asset_id for asset_id, _ in judge.calls[8:]]
+        assert len(set(rejudged)) == len(rejudged)  # untried rows go first
+        return len(rejudged)
+
+    assert await rejudge_calls("down.db", (0.0, 0.0)) == 6  # 3 misses, twice
+    assert await rejudge_calls("stopped.db", (60.0,)) == 0
 
 
 # -------------------------------------------------------------- kill and resume

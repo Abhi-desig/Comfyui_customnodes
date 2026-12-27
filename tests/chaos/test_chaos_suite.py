@@ -34,6 +34,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from comfy_controller import runner as runner_module
 from comfy_controller.adapters.comfy_http import ComfyHTTP
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.sqlite_store import SQLiteStore
@@ -73,7 +74,9 @@ def _assert_genuinely_readable_png(path: Path) -> None:
 
 
 @pytest.mark.slow
-async def test_bulk_chaos_run_every_asset_reaches_one_terminal_state(tmp_path):
+async def test_bulk_chaos_run_every_asset_reaches_one_terminal_state(tmp_path, monkeypatch):
+    # The storm never clears here, so don't sit through the end-of-run re-judge waits.
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0, 0.0))
     # `comfy_output_dir` configured end-to-end (FakeComfy's own write side AND
     # the runner's read side) so this run genuinely exercises the judge/
     # prefilter read-the-file path instead of leaving `comfy_output_dir`
