@@ -77,7 +77,8 @@ the judge is asked or shown is not: the old answers no longer count.
 
 A check marked `decided_by: code` in the rubric is measured, not asked. Its row
 is the same for every model, and trying another limit for it (under
-`prefilter:`) is free: change it and run again. If you can't get such a check
+`prefilter:`) is free: change it and run again. That also renews the approval,
+which stops counting when a limit changes. If you can't get such a check
 to OK, set it back to `judge`; no model can be approved until every row is OK.
 
 ## 4. Read the result
@@ -180,6 +181,6 @@ checks:                           # one entry per required check
 If `rubric_hash` no longer matches, the file is out of date and the judge
 ignores it: calibrate again. The hash covers everything sent to the judge
 except the image and its brief: the questions, the example images, `effort`,
-`max_image_edge_px`, which checks are left to code, and the prompt text inside
-`claude_judge.py`. A new version of the Anthropic library can change it too, if
+`max_image_edge_px`, and the prompt text inside `claude_judge.py`. It also
+covers which checks are decided by code, and their limits. A new version of the Anthropic library can change it too, if
 it changes what is sent.

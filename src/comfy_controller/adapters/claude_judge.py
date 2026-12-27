@@ -711,8 +711,11 @@ def rubric_hash(rubric: RubricConfig) -> str:
     this file, so old calibration votes and an old approval can be recognised as stale.
     It hashes a real request, so there is no list of settings to keep up to date.
 
-    The limits of `decided_by: code` checks are left out: they say nothing about a model,
-    and calibration measures those checks afresh in every run."""
+    Also covers the limits of `decided_by: code` checks, which an approval was measured with."""
     judge = ClaudeJudge(None, rubric)
     request = judge._request("", judge._user_content(Asset(id="", workflow="", inputs={"brief": "-"}), []))
-    return hashlib.sha256(json.dumps([request, _NO_BRIEF, rubric.max_image_edge_px]).encode()).hexdigest()[:16]
+    asked = [request, _NO_BRIEF, rubric.max_image_edge_px]
+    if by_code := [[c.name, c.required] for c in rubric.checks if c.decided_by == "code"]:
+        limits = rubric.prefilter
+        asked += [by_code, limits.brand_palette_rgb, limits.max_palette_delta_e, limits.max_clipped_fraction]
+    return hashlib.sha256(json.dumps(asked).encode()).hexdigest()[:16]

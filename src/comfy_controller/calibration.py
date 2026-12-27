@@ -241,6 +241,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
     except yaml.YAMLError as exc:
         raise CalibrationError(f"{args.rubric} is not valid YAML: {exc}") from exc
     checks = [c.name for c in rubric.checks if c.required]
+    # The models are only asked these, so moving a limit of a code check doesn't make old votes useless.
+    asked = dataclasses.replace(rubric, checks=tuple(c for c in rubric.checks if c.decided_by == "judge"))
+    if not asked.required_check_names:
+        raise CalibrationError(f"code decides every required check in {args.rubric}, so there is no model to choose")
     models = list(dict.fromkeys(args.models or [rubric.cost_lever_model, rubric.model]))
     if unpriced := [m for m in models if m not in rubric.pricing]:
         raise CalibrationError(f'no price for {", ".join(unpriced)} under "pricing:" in {args.rubric}')
@@ -255,7 +259,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         if failed < failures_needed(args.target):
             print(f"Warning: {check} has {failed} human failures. No model can be approved with fewer than {failures_needed(args.target)}.")
 
-    n, version = max(1, rubric.self_consistency_n), rubric_hash(rubric)
+    n, version = max(1, rubric.self_consistency_n), rubric_hash(asked)
     cache_path = args.labels.with_suffix(".votes.jsonl")
     votes = load_votes(cache_path)
     todo = [(i, m, n - len(votes[i.key, m, version])) for m in models for i in images]
@@ -271,10 +275,9 @@ def run(args: argparse.Namespace, client: Any) -> int:
             if not (api_key := os.environ.get("ANTHROPIC_API_KEY")):
                 raise CalibrationError("ANTHROPIC_API_KEY is not set")
             client = build_client(api_key)
-        asyncio.run(collect_votes(todo, rubric, client, votes, cache_path))
+        asyncio.run(collect_votes(todo, asked, client, votes, cache_path))
 
-    # Code gives the same answer every time and costs nothing, so its answers are never taken from
-    # the saved votes: after changing a limit in the rubric, another run shows the effect for free.
+    # Code's answers are free, so they are measured in every run and not saved with the votes.
     by_code = {
         i.key: {
             c.name: prefilter.decide(c.name, [i.path], rubric.prefilter).passed
@@ -331,7 +334,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         "target_miss_rate": args.target,
         "images": count,
         "date": date.today().isoformat(),
-        "rubric_hash": version,
+        "rubric_hash": rubric_hash(rubric),
         "checks": rows,
     }
     out.write_text("# Written by comfy_controller.calibration. Don't edit by hand.\n" + yaml.safe_dump(result, sort_keys=False))

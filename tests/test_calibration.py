@@ -330,7 +330,11 @@ def test_the_hash_covers_everything_the_judge_is_asked(tmp_path: Path, monkeypat
     assert _hash(s) == same
     # Moving a check between Claude and code changes the prompt; the model's price or name doesn't.
     by_code = [*RUBRIC["checks"], {**lighting, "decided_by": "code"}]
-    assert _hash(s, checks=by_code) != hashes[3]
+    code_hashes = [_hash(s, checks=by_code)] + [
+        _hash(s, checks=by_code, prefilter={**RUBRIC["prefilter"], limit: 1})
+        for limit in ("max_clipped_fraction", "max_palette_delta_e")
+    ]
+    assert len({*code_hashes, *hashes}) == len(code_hashes) + len(hashes)
     assert _hash(s, model=CHEAP) == same
 
 
@@ -358,6 +362,13 @@ def test_a_code_check_is_measured_afresh_for_free(tmp_path: Path, capsys: pytest
     again = FakeClient(s.truth)
     assert s.run(again) == 0  # now it fails every picture, good ones too, so it misses none
     assert not again.calls
+
+
+def test_nothing_to_calibrate_when_code_decides_everything(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path, failures=1)
+    s.rubric.write_text(yaml.safe_dump({**RUBRIC, "checks": [{"name": "lighting_quality", "question": "?", "decided_by": "code"}]}))
+    assert s.run(FakeClient(s.truth), "--yes") == 2
+    assert "no model to choose" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------------ label files
