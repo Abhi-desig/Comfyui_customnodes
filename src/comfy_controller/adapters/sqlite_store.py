@@ -27,6 +27,8 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
+import structlog
+
 from ..models import (
     Asset,
     AssetRecord,
@@ -34,6 +36,8 @@ from ..models import (
     ExecutionError,
     QCVerdict,
 )
+
+log = structlog.get_logger(__name__)
 
 # Forward-only migrations: each entry is applied exactly once, in order, the
 # first time a DB is opened at a version below it. Kept minimal but real —
@@ -216,22 +220,48 @@ class SQLiteStore:
         await asyncio.to_thread(self._load_batch_sync, assets)
 
     def _load_batch_sync(self, assets: list[Asset]) -> None:
+        """Idempotent: reloading a manifest never resets progress. A row still
+        waiting to be claimed takes the manifest's current inputs. Any other
+        row keeps the inputs its image was made from; a manifest edit is kept
+        beside them (`$.edited`, which `Asset` ignores) for `regenerate`."""
+        edited: list[str] = []
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 for asset in assets:
-                    # Idempotent: reloading the same manifest after a restart
-                    # must not reset progress on assets already in flight.
-                    self._conn.execute(
-                        """INSERT INTO assets (id, asset_json, state)
-                           VALUES (?, ?, ?)
-                           ON CONFLICT(id) DO NOTHING""",
-                        (asset.id, asset.model_dump_json(), AssetState.PENDING.value),
-                    )
+                    row = self._conn.execute(
+                        "SELECT state, asset_json FROM assets WHERE id=?", (asset.id,)
+                    ).fetchone()
+                    if row is None or row["state"] in ("pending", "retry_wait"):
+                        self._conn.execute(
+                            """INSERT INTO assets (id, asset_json, state)
+                               VALUES (?, ?, 'pending')
+                               ON CONFLICT(id) DO UPDATE SET asset_json=excluded.asset_json""",
+                            (asset.id, asset.model_dump_json()),
+                        )
+                    elif Asset.model_validate_json(row["asset_json"]).model_dump(mode="json") == asset.model_dump(
+                        mode="json"
+                    ):
+                        self._conn.execute(
+                            "UPDATE assets SET asset_json=json_remove(asset_json, '$.edited') WHERE id=?", (asset.id,)
+                        )
+                    else:
+                        self._conn.execute(
+                            "UPDATE assets SET asset_json=json_set(asset_json, '$.edited', json(?)) WHERE id=?",
+                            (asset.model_dump_json(), asset.id),
+                        )
+                        edited.append(asset.id)
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+        if edited:
+            log.warning(
+                "manifest_edits_not_applied",
+                ids=edited,
+                hint="already processed or in progress, so the old inputs stay; once a row is finished, "
+                "`comfyctl regenerate ID` makes it again with the new ones",
+            )
 
     async def claim_next(
         self, *, job_key_fn: Callable[[Asset, int], str] | None = None
@@ -456,20 +486,25 @@ class SQLiteStore:
         PENDING one. Admin-only, so not part of the frozen `StorePort`.
 
         `attempt` and `crash_count` go back to 0 so the new run gets the same
-        full set of retries as any new asset.
+        full set of retries as any new asset. A manifest edit that
+        `load_batch` could not apply is applied here, and is also the one
+        reason a SAVED row can be made again.
         """
         await asyncio.to_thread(
             self._review_sync,
             asset_id,
             """UPDATE assets
-               SET state='pending', attempt=0, job_key=NULL, comfy_prompt_id=NULL,
+               SET asset_json=coalesce(json_extract(asset_json, '$.edited'), asset_json),
+                   state='pending', attempt=0, job_key=NULL, comfy_prompt_id=NULL,
                    output_paths_json='[]', last_error_json=NULL,
                    last_verdict_json=NULL, crash_count=0, retry_after=NULL,
                    reconciling=0
-               WHERE id=? AND state IN
-                   ('parked_approval', 'skipped_review', 'judge_unavailable', 'permanent_error')""",
+               WHERE id=? AND (
+                   state IN ('parked_approval', 'skipped_review', 'judge_unavailable', 'permanent_error')
+                   OR (state='saved' AND json_extract(asset_json, '$.edited') IS NOT NULL))""",
             "approved_for_regeneration",
-            "regenerate needs parked_approval, skipped_review, judge_unavailable or permanent_error",
+            "regenerate needs parked_approval, skipped_review, judge_unavailable or permanent_error, "
+            "or saved with an edited manifest row",
         )
 
     async def accept(self, asset_id: str) -> None:

@@ -27,6 +27,7 @@ import pytest
 
 from comfy_controller.adapters import sqlite_store
 from comfy_controller.adapters.sqlite_store import ReviewRefused, SQLiteStore, SubmissionNotRecorded
+from comfy_controller.cli import configure_logging
 from comfy_controller.models import Asset, AssetState, ExecutionError, QCVerdict, CheckResult
 
 
@@ -260,6 +261,39 @@ def test_accept_refuses_a_parked_row_without_a_finished_image(tmp_path, broken):
     with pytest.raises(ReviewRefused, match="finished image"):
         run(store.accept("x"))
     assert _row(store) == before
+
+
+@pytest.mark.parametrize("state", [s.value for s in AssetState])
+def test_an_edited_manifest_updates_waiting_rows_and_reports_the_others(tmp_path, capsys, state):
+    """L-m: reloading an edited manifest silently kept the old prompt."""
+    configure_logging(json_logs=True)
+    new = Asset(id="x", workflow="w.json", inputs={"prompt": "new"})
+    store = SQLiteStore(tmp_path / "s.db")
+    before = SQLiteStore._row_to_record(_row_in(store, state))
+    run(store.load_batch([new, Asset(id="unrelated", workflow="w.json")]))
+
+    after = SQLiteStore._row_to_record(_row(store))
+    err = capsys.readouterr().err
+    if state in ("pending", "retry_wait"):
+        assert after == before.model_copy(update={"asset": new})
+        assert err == ""
+        return
+    assert after == before
+    assert '"ids": ["x"]' in err and "comfyctl regenerate" in err
+
+    if state not in ("claimed", "submitted"):
+        run(store.requeue_for_regeneration("x"))
+        assert run(store.claim_next()).asset.id == "unrelated"
+        assert run(store.claim_next()).asset == new  # not the prompt it was first loaded with
+
+
+def test_undoing_a_manifest_edit_drops_it(tmp_path):
+    store = SQLiteStore(tmp_path / "s.db")
+    _row_in(store, "saved")
+    run(store.load_batch([Asset(id="x", workflow="w.json", seed=2)]))
+    run(store.load_batch([Asset(id="x", workflow="w.json")]))
+    with pytest.raises(ReviewRefused, match="is saved"):
+        run(store.requeue_for_regeneration("x"))
 
 
 # ------------------------------------------------------------------ stateful test

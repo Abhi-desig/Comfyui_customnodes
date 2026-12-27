@@ -201,11 +201,17 @@ accept the image.
 |---|---|---|
 | `parked_approval`, `skipped_review` | yes, if there is an image and no recorded error | yes |
 | `judge_unavailable` (never judged), `permanent_error` (no image) | no | yes |
-| `pending`, `claimed`, `submitted`, `retry_wait`, `saved` | no | no |
+| `saved` | no | only if its manifest row was edited (below) |
+| `pending`, `claimed`, `submitted`, `retry_wait` | no | no |
 
 A refused command exits 1, names the current state and changes nothing. Both
 commands are recorded in `run_log` (`accepted_by_reviewer`,
 `approved_for_regeneration`), so never `UPDATE assets SET state=...` by hand.
+
+**Edited the manifest?** Start the controller again with it. Rows not generated
+yet take the new inputs. Rows already processed keep their image, and the log
+line `manifest_edits_not_applied` lists their ids: run `comfyctl regenerate` on
+the ones you want made again with the new inputs.
 
 ## 5. `JUDGE_UNAVAILABLE` vs. a rubric failure
 
