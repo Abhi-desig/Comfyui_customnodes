@@ -408,6 +408,15 @@ async def test_prefilter_rejection_skips_the_api_entirely(asset: Asset, tmp_path
     assert "not called" in verdict.critique
 
 
+async def test_no_images_fails_without_an_api_call(asset: Asset) -> None:
+    judge, client = make_judge([all_pass()])
+    verdict = await judge.judge(asset, [])
+
+    assert verdict.failed_checks == ["_no_images"]
+    assert not verdict.passed
+    assert client.messages.call_count == 0
+
+
 async def test_cheap_mode_n1_single_call(asset: Asset, clean_image: Path) -> None:
     judge, client = make_judge([all_pass()], make_config(self_consistency_n=1))
     verdict = await judge.judge(asset, [clean_image])

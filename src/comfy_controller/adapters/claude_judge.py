@@ -313,6 +313,11 @@ class ClaudeJudge:
     # -------------------------------------------------------------------- public
 
     async def judge(self, asset: Asset, image_paths: list[Path]) -> QCVerdict:
+        if not image_paths:
+            return QCVerdict(
+                checks=[CheckResult(name="_no_images", evidence="there was no image to look at", passed=False)],
+                critique="No images to judge — the judge API was not called.",
+            )
         prefilter_failures = prefilter.evaluate(image_paths, self._config.prefilter)
         if prefilter_failures:
             log.info("judge.prefilter_rejected", asset_id=asset.id, checks=prefilter_failures[0].name)
