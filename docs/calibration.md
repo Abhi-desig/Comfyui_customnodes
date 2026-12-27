@@ -165,7 +165,7 @@ cheaper model passed. Which ones depends only on the asset's id, so a repeated
 run checks the same ones. When both pass the image, the log says
 `judge.spot_check_agreed`. When they don't, it says
 `judge.spot_check_disagreed` and the image is parked for a person. In a
-sequence, that frame is generated again instead.
+sequence, one such frame parks the whole sequence.
 
 **What to do about a disagreement:** look at the parked image.
 
