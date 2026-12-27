@@ -1,8 +1,7 @@
 """The 50-asset chaos acceptance suite.
 
-Every scenario the task brief calls out is covered, split across a couple of
-focused `BatchRunner.run()` calls rather than crammed into one single
-mega-run:
+The scenarios are split across a couple of focused `BatchRunner.run()` calls
+rather than crammed into one single mega-run:
 
 * `test_bulk_chaos_run_every_asset_reaches_one_terminal_state` -- ~50 assets
   in ONE run, injecting (simultaneously, via `RoutingComfy`/`RoutingJudge`

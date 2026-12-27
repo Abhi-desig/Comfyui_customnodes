@@ -445,7 +445,7 @@ class StoreMachine(RuleBasedStateMachine):
         pending = run(self.store.needing_reconciliation())
         for rec in pending:
             # Stand-in for "checked ComfyUI, couldn't confirm either way" --
-            # the store must never decide this on its own (req #4), so the
+            # the store must never decide this on its own, so the
             # test plays the caller's role here explicitly.
             run(self.store.transition(rec.asset.id, AssetState.RETRY_WAIT, retry_after_s=0))
 

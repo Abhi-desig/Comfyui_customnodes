@@ -1,4 +1,4 @@
-"""Domain models. Frozen in Wave 0 — every other module builds against these."""
+"""Domain models. Every other module builds on these."""
 
 from __future__ import annotations
 

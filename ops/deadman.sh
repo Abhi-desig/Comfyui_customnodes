@@ -36,7 +36,7 @@
 #
 #              A missing heartbeat file is treated as fail-safe (terminate)
 #              EXCEPT during DEADMAN_STARTUP_GRACE_MIN after boot/restart
-#              (see check_heartbeat()/`_seconds_since_boot_marker()` below):
+#              (see check_heartbeat()/`_seconds_since_startup_marker()` below):
 #              the controller (and, before it, ComfyUI's own model load) can
 #              legitimately take a few minutes to come up and write its
 #              first heartbeat, and without a grace period layer 2 would
@@ -145,10 +145,9 @@ DEADMAN_LOG_FILE="${DEADMAN_LOG_FILE:-/var/log/comfy-controller/deadman.log}"
 # unwritable DEADMAN_LOG_FILE (read-only/full /var/log, or the unit running
 # as a user without permission to it) makes `tee` return non-zero, and
 # pipefail propagates that as the whole pipeline's exit status -- which,
-# unguarded, kills the script via `set -e`. That is exactly the auditor's
-# reproduction: terminate_instance() used to call log() as its first
-# statement, so a merely-unwritable log path meant `shutdown` never ran at
-# all. The `|| true` on both lines below is the fix; see also
+# unguarded, kills the script via `set -e`. That has happened:
+# terminate_instance() used to call log() as its first statement, so a
+# merely-unwritable log path meant `shutdown` never ran at all. The `|| true` on both lines below is the fix; see also
 # terminate_instance()'s own comment for the second, structural half of it.
 log() {
     mkdir -p "$(dirname "${DEADMAN_LOG_FILE}")" 2>/dev/null || true
@@ -282,7 +281,7 @@ terminate_instance() {
     esac
 
     # ------------------------------------------------------------------
-    # Guaranteed local fallback. This is the part the auditor's repro broke:
+    # Guaranteed local fallback. This is the part that once broke:
     # terminate_instance() used to call log() as its very first statement,
     # so an unwritable log file + `set -e`/pipefail meant the `shutdown`
     # line below never ran at all. log() is now non-fatal on its own (see

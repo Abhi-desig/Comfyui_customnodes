@@ -1,6 +1,6 @@
 """Tests for preflight.py: comfyctl's real-environment self-check.
 
-No network, no GPU -- per the task brief. Anything that would otherwise hit
+No network, no GPU. Anything that would otherwise hit
 a real network (Slack) is exercised through an injected fake client; anything that talks to "ComfyUI" spins up a real, local FakeComfy
 test server (127.0.0.1, an actual aiohttp app) exactly like test_cli.py's
 end-to-end tests already do -- that's a real HTTP/WS round trip against a

@@ -1,8 +1,5 @@
-"""Port protocols. Frozen in Wave 0.
-
-Every adapter implements one of these; the core depends only on these. Wave 1
-agents can work in parallel because nothing here changes once reviewed.
-"""
+"""Port protocols: every adapter implements one of these, and the core depends
+only on these."""
 
 from __future__ import annotations
 

@@ -1,11 +1,10 @@
 """JudgePort implementation backed by the Claude Messages API (vision + structured
 outputs).
 
-Design constraints this file exists to satisfy (see task brief for the full
-rationale, this is the short version):
+The rules this file follows:
 
   1. Binary checks, not a 1-10 score — see config/rubric.yaml.
-  2. Evidence before verdict — `CheckResult` (models.py, frozen) already
+  2. Evidence before verdict — `CheckResult` (models.py) already
      declares `evidence` before `passed`; we send that exact schema as
      `output_config.format`, so the model is structurally forced to write
      evidence before it can commit to a verdict (G-Eval).
