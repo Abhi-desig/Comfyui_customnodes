@@ -342,6 +342,46 @@ async def test_judge_unavailable_is_not_saved_and_not_dropped(tmp_path, monkeypa
         await _teardown_comfy(fc, comfy)
 
 
+@pytest.mark.parametrize(
+    ("kind", "state"), [(AssetKind.SINGLE, AssetState.SKIPPED_REVIEW), (AssetKind.SEQUENCE, AssetState.PARKED_APPROVAL)]
+)
+async def test_success_without_output_files_is_a_failure_and_never_judged(tmp_path, kind, state):
+    """M10: with comfy_output_dir unset, a job that saved nothing was judged on
+    its text alone, and passed."""
+    judge = FakeJudge()
+    comfy = _ScriptedComfy(lambda pid, _g: JobOutcome(prompt_id=pid, succeeded=True))
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    runner.retry_policy.next_action = lambda *_a, attempt, kind: RetryDecision(attempt < 1, 0.0, state)
+    try:
+        asset = Asset(id="a0", kind=kind, workflow=_workflow_json(tmp_path), frame_count=1)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert (rec.state, rec.last_error.exception_type) == (state, "NoOutput")
+        assert judge.calls == []
+        assert comfy._n == 2  # it gets the one retry an unknown error gets
+    finally:
+        await store.close()
+
+
+async def test_reconciled_success_without_output_files_is_never_judged(tmp_path):
+    """M10, found at startup after a crash."""
+    class _Remembers(_ScriptedComfy):
+        async def history(self, prompt_id: str):
+            return {"status": {"status_str": "success"}, "outputs": {}}
+
+    judge = FakeJudge()
+    runner, store = _make_runner(_Remembers(_saves_all), judge, tmp_path / "s.db")
+    try:
+        await store.load_batch([Asset(id="a0", workflow=_workflow_json(tmp_path))])
+        await store.claim_next(job_key_fn=runner._job_key_fn)
+        await store.record_submission("a0", "before-the-crash")
+        await runner._reconcile_startup()
+        assert read_all_records(store)[0].state is AssetState.SKIPPED_REVIEW
+        assert judge.calls == []
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("kind", list(AssetKind))
 @pytest.mark.parametrize("passes", [True, False])
 async def test_short_judge_outage_is_rejudged_from_disk_before_the_report(tmp_path, kind, passes):

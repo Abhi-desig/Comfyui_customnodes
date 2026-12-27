@@ -66,6 +66,8 @@ _MAX_SAMPLER_STEPS = 150
 # Larger than any frame_count, so frame i's retry seed is never another frame's first seed.
 _FRAME_RESEED_STEP = 1_000_003
 
+_NO_OUTPUT_MESSAGE = "job reported success but produced no output files"
+
 # Waits before each end-of-run pass over JUDGE_UNAVAILABLE rows. Short: the GPU
 # box is idle and billing by then. A pass ends after this many rows in a row go
 # unanswered, because each one costs the judge's own retries.
@@ -716,7 +718,8 @@ class BatchRunner:
             qc_round += 1
 
     async def _await_outcome(self, record: AssetRecord, prompt_id: str) -> JobOutcome | None:
-        """A timeout becomes a TEMPORARY failure, after making sure the job can
+        """A "success" with no output files is a failure: there is nothing to
+        judge or save. A timeout becomes a TEMPORARY failure, after making sure the job can
         no longer run (interrupted if running, dropped if queued), so a retry
         never runs it twice.
 
@@ -740,7 +743,13 @@ class BatchRunner:
             await self._yield_claim_for_halt(record, "stop requested", where="await_outcome", detail=prompt_id)
             return None
         try:
-            return wait.result()
+            outcome = wait.result()
+            if outcome.succeeded and not outcome.output_paths:
+                outcome.succeeded = False
+                outcome.error = ExecutionError(
+                    prompt_id=prompt_id, exception_type="NoOutput", exception_message=_NO_OUTPUT_MESSAGE
+                )
+            return outcome
         except asyncio.TimeoutError:
             await self._stop_job(prompt_id)
             return JobOutcome(
@@ -837,15 +846,16 @@ class BatchRunner:
     def _unreadable_outputs(self, paths: list[Path]) -> list[str]:
         """Which of `paths` a judge could not possibly open, and why.
 
-        Only enforced once `comfy_output_dir` is configured -- without it the
-        controller has no way to resolve a relative path to real bytes and has
-        no business asserting anything about the filesystem.
+        The files themselves are only checked once `comfy_output_dir` is
+        configured -- without it the controller has no way to resolve a
+        relative path to real bytes and has no business asserting anything
+        about the filesystem.
         """
+        if not paths:
+            return [_NO_OUTPUT_MESSAGE]
         if self.config.comfy_output_dir is None:
             return []
         problems: list[str] = []
-        if not paths:
-            return ["job reported success but produced no output files"]
         for path in paths:
             try:
                 stat = path.stat()
@@ -1061,7 +1071,7 @@ class BatchRunner:
                     await self._maybe_touch_heartbeat()
                     if outcome.succeeded:
                         self.breaker.record_success(partition)
-                        frame_paths[i] = outcome.output_paths[0] if outcome.output_paths else ""
+                        frame_paths[i] = outcome.output_paths[0]
                         return True
                     error = outcome.error or ExecutionError(prompt_id=prompt_id, exception_message="unknown failure")
 
