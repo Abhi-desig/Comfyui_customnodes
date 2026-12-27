@@ -831,6 +831,15 @@ async def test_both_tiers_share_one_time_limit(asset: Asset, clean_image: Path, 
         await judge.judge(asset, [clean_image])
 
 
+@pytest.fixture()
+def logs(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """What the judge logs. Not capture_logs(): that misses a logger another test's configure() has cached."""
+    capture = structlog.testing.LogCapture()
+    logger = structlog.wrap_logger(None, [capture], structlog.make_filtering_bound_logger(0), cache_logger_on_first_use=False)
+    monkeypatch.setattr("comfy_controller.adapters.claude_judge.log", logger)
+    return capture.entries
+
+
 def _spot_checked_asset(spot_checked: bool = True) -> Asset:
     return next(
         a for a in (Asset(id=f"asset-{i}", workflow="w.json") for i in range(1000)) if _is_spot_checked(a.id) is spot_checked
@@ -843,23 +852,23 @@ def test_the_spot_check_picks_the_same_5_percent_every_time() -> None:
     assert picked[:3] == [24, 27, 29]  # not hash(), which differs in every process
 
 
-async def test_a_spot_check_that_agrees_passes_the_image(clean_image: Path, tmp_path: Path) -> None:
+async def test_a_spot_check_that_agrees_passes_the_image(clean_image: Path, tmp_path: Path, logs: list[Any]) -> None:
     judge, messages = _two_tier_judge(_rubric_file(tmp_path), [all_pass()] * 3, [all_pass()] * 3)
-    with structlog.testing.capture_logs() as logs:
-        assert (await judge.judge(_spot_checked_asset(), [clean_image])).passed
+    assert (await judge.judge(_spot_checked_asset(), [clean_image])).passed
     assert messages.models == [CHEAP] * 3 + [TOP] * 3
     assert "second look" not in json.dumps(messages.requests[-1]["messages"])  # it is asked every check
     assert "judge.spot_check_agreed" in [log["event"] for log in logs]
 
 
 @pytest.mark.parametrize("top_fails", [2, 3])  # split, and sure
-async def test_a_spot_check_that_disagrees_goes_to_a_person(clean_image: Path, tmp_path: Path, top_fails: int) -> None:
+async def test_a_spot_check_that_disagrees_goes_to_a_person(
+    clean_image: Path, tmp_path: Path, logs: list[Any], top_fails: int
+) -> None:
     failed = with_failure("anatomy_correct")
     failed.fix.action = "reseed"
     top = [failed] * top_fails + [all_pass()] * (3 - top_fails)
     judge, _ = _two_tier_judge(_rubric_file(tmp_path), [all_pass()] * 3, top)
-    with structlog.testing.capture_logs() as logs:
-        verdict = await judge.judge(_spot_checked_asset(), [clean_image])
+    verdict = await judge.judge(_spot_checked_asset(), [clean_image])
     assert verdict.failed_checks == ["anatomy_correct", "_low_confidence"]  # the runner parks this one
     assert "spot check" in verdict.checks[-1].evidence
     assert [log["log_level"] for log in logs if log["event"] == "judge.spot_check_disagreed"] == ["warning"]
@@ -880,7 +889,7 @@ async def test_a_spot_check_that_disagrees_goes_to_a_person(clean_image: Path, t
     ],
 )
 async def test_without_a_usable_calibration_the_top_model_judges_alone(
-    asset: Asset, clean_image: Path, tmp_path: Path, result: Any, problem: str | None
+    asset: Asset, clean_image: Path, tmp_path: Path, logs: list[Any], result: Any, problem: str | None
 ) -> None:
     rubric = _rubric_file(tmp_path, **(result if isinstance(result, dict) else {}))
     if isinstance(result, str):
@@ -888,10 +897,10 @@ async def test_without_a_usable_calibration_the_top_model_judges_alone(
     elif result is None:
         (tmp_path / "judge_calibration.yaml").unlink()
 
-    with structlog.testing.capture_logs() as logs:
-        judge, messages = _two_tier_judge(rubric, [], [all_pass()] * 3)
-    assert [log["problem"] for log in logs if problem is None or problem not in log["problem"]] == []
+    logs.clear()  # building the file already loaded the rubric once
+    judge, messages = _two_tier_judge(rubric, [], [all_pass()] * 3)
     assert len(logs) == (problem is not None)
+    assert all(problem in log["problem"] for log in logs)
 
     assert (await judge.judge(asset, [clean_image])).passed
     assert messages.models == [TOP] * 3
