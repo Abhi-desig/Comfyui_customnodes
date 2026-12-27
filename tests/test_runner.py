@@ -14,6 +14,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
@@ -492,6 +493,38 @@ async def test_rows_with_missing_files_do_not_use_up_the_rejudge_passes(tmp_path
         await asyncio.wait_for(runner.run(), timeout=10.0)
         assert await store.summary() == {AssetState.SKIPPED_REVIEW: 4, AssetState.SAVED: 1}
         assert [asset_id for asset_id, _ in judge.calls] == ["z"]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(("consistent", "state"), [(True, AssetState.SAVED), (False, AssetState.PARKED_APPROVAL)])
+async def test_rejudged_sequence_still_has_to_be_consistent(tmp_path, monkeypatch, consistent, state):
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0,))
+    drift = SimpleNamespace(tripped=not consistent, value=0.0)
+    checker = SimpleNamespace(
+        check_sequence=lambda _paths: SimpleNamespace(pairs=[], brightness_drift=drift, color_drift=drift))
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db")
+    runner.frame_consistency = checker
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=2)
+        await _leave_unjudged(store, asset, ["0.png", "1.png"])
+        await asyncio.wait_for(runner.run(), timeout=10.0)
+        assert await store.summary() == {state: 1}
+    finally:
+        await store.close()
+
+
+async def test_sequence_with_frames_missing_from_its_row_is_never_saved(tmp_path, monkeypatch):
+    """Rows from before every frame was kept hold one path."""
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0,))
+    judge = FakeJudge()
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), judge, tmp_path / "s.db")
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=3)
+        await _leave_unjudged(store, asset, ["0.png"])
+        await asyncio.wait_for(runner.run(), timeout=10.0)
+        assert await store.summary() == {AssetState.JUDGE_UNAVAILABLE: 1}
+        assert judge.calls == []
     finally:
         await store.close()
 
