@@ -166,10 +166,11 @@ def test_pod_entrypoint_hands_the_exit_code_to_the_stop_hook(tmp_path):
 def test_pod_entrypoint_keeps_the_pod_after_a_stop_request(tmp_path):
     proc = _run_entrypoint(tmp_path, controller_exit=143, controller_sleep=0, started_ago_s=0)
     try:
+        # The output sync loop runs on a fresh pod (its source folder didn't exist yet).
+        # Wait for it: on a busy machine the first pass can take over 2 s to start.
+        assert _wait_for((tmp_path / "rclone_calls").exists, timeout=30)
         time.sleep(2.0)
         assert _terminate_calls(tmp_path) == []
         assert proc.poll() is None  # still alive, so layer 2 can still act
-        # The output sync loop runs on a fresh pod (its source folder didn't exist yet).
-        assert (tmp_path / "rclone_calls").exists()
     finally:
         _stop(proc)
