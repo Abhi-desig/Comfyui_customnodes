@@ -276,7 +276,7 @@ def test_an_edited_manifest_updates_waiting_rows_and_reports_the_others(tmp_path
     after = SQLiteStore._row_to_record(_row(store))
     err = capsys.readouterr().err
     if state in ("pending", "retry_wait"):
-        assert after == before.model_copy(update={"asset": new})
+        assert after == before.model_copy(update={"asset": new, "last_verdict": None})
         assert err == ""
         return
     assert after == before

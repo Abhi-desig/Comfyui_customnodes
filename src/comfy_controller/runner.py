@@ -399,8 +399,8 @@ class BatchRunner:
         self._graph_cache_errors: dict[str, str] = {}
         self._graph_cache_lock = threading.Lock()
 
-        # Per asset, how often each check failed. In memory only: a restart
-        # costs at most one extra regeneration before the asset is parked.
+        # Per asset, how often each check failed. In memory only: after a
+        # restart it starts from the row's last verdict.
         self._failed_checks: defaultdict[str, Counter[str]] = defaultdict(Counter)
 
         self._stop_event = asyncio.Event()
@@ -444,10 +444,11 @@ class BatchRunner:
                 log.exception("comfyui_start_failed")
                 await self._safe_notify(self.notifier.alert, "ComfyUI did not start", f"{type(exc).__name__}: {exc}")
                 return False
+        # Before the manifest: a row a crash left in progress can only take a
+        # manifest edit once it is waiting again.
+        await self._reconcile_startup()
         if assets:
             await self.store.load_batch(assets)
-
-        await self._reconcile_startup()
 
         summary = await self.store.summary()
         self._total = sum(summary.values())
@@ -637,6 +638,9 @@ class BatchRunner:
         except WorkflowLoadError as exc:
             await self._finish_unloadable_workflow(asset, exc)
             return
+
+        if record.last_verdict is not None and asset.id not in self._failed_checks:
+            _repeated_failure(self._failed_checks[asset.id], record.last_verdict)
 
         seed = _first_seed(record)
         tried: list[dict[str, Any]] = []  # this claim's graphs, none of which may be sent twice
@@ -1372,7 +1376,6 @@ class BatchRunner:
                     asset.id, AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=found.output_paths
                 )
             else:
-                _repeated_failure(self._failed_checks[asset.id], verdict)  # counts towards the limit
                 await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=verdict)
         else:
             error = found.error or ExecutionError(prompt_id=found.prompt_id, exception_message="unknown failure")

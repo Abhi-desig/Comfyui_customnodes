@@ -234,16 +234,19 @@ class SQLiteStore:
                     row = self._conn.execute(
                         "SELECT state, asset_json FROM assets WHERE id=?", (asset.id,)
                     ).fetchone()
+                    same = row is not None and Asset.model_validate_json(row["asset_json"]).model_dump(
+                        mode="json"
+                    ) == asset.model_dump(mode="json")
                     if row is None or row["state"] in ("pending", "retry_wait"):
+                        # An edit drops the last verdict: it was about the old inputs' image.
                         self._conn.execute(
                             """INSERT INTO assets (id, asset_json, state)
                                VALUES (?, ?, 'pending')
-                               ON CONFLICT(id) DO UPDATE SET asset_json=excluded.asset_json""",
-                            (asset.id, asset.model_dump_json()),
+                               ON CONFLICT(id) DO UPDATE SET asset_json=excluded.asset_json,
+                                   last_verdict_json=CASE WHEN ? THEN last_verdict_json END""",
+                            (asset.id, asset.model_dump_json(), same),
                         )
-                    elif Asset.model_validate_json(row["asset_json"]).model_dump(mode="json") == asset.model_dump(
-                        mode="json"
-                    ):
+                    elif same:
                         self._conn.execute(
                             "UPDATE assets SET asset_json=json_remove(asset_json, '$.edited') WHERE id=?", (asset.id,)
                         )

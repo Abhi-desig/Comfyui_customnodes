@@ -865,6 +865,41 @@ async def test_requeued_asset_carries_on_from_its_last_fix(tmp_path):
         await store.close()
 
 
+@pytest.mark.parametrize("image_found", [False, True])
+@pytest.mark.parametrize("edited", [True, False])
+async def test_manifest_edited_after_a_crash_applies_to_the_crashed_row(tmp_path, image_found, edited):
+    """The manifest was loaded before the crashed row was handed back, so the
+    edit was set aside and the image made from the old inputs."""
+    class _Remembers(_ScriptedComfy):
+        async def history(self, prompt_id: str):
+            if image_found:
+                return {"status": {"status_str": "success"}, "outputs": {"9": {"images": [{"filename": "x.png"}]}}}
+            return None
+
+    judge = FakeJudge()
+    for _ in range(1 + image_found):
+        judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    comfy = _Remembers(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    wf = _workflow_json(tmp_path)
+    try:
+        await store.load_batch([Asset(id="a0", workflow=wf, seed=1)])
+        await store.claim_next(job_key_fn=runner._job_key_fn)
+        await store.record_submission("a0", "before-the-crash")
+        seed = 2 if edited else 1
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=wf, seed=seed)]), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert rec.asset.seed == seed
+        if image_found and not edited:  # the found image counts: same check twice
+            assert (rec.state, comfy._n) == (AssetState.PARKED_APPROVAL, 1)
+            assert _sampler(comfy.graphs[0])["seed"] != 1
+        else:  # a rejection of the old inputs' image says nothing about the new ones
+            assert (rec.state, comfy._n) == (AssetState.SAVED, 2)
+            assert _sampler(comfy.graphs[0])["seed"] == seed
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("found", ["nothing", "a failed job", "a store error"])
 async def test_a_crash_keeps_the_fix_the_asset_was_waiting_with(tmp_path, found):
     class _Remembers(_ScriptedComfy):
