@@ -6,6 +6,7 @@ and inspect, never the real slack_sdk transport.
 
 from __future__ import annotations
 
+import json
 from io import BytesIO
 
 import pytest
@@ -250,6 +251,20 @@ async def test_alert_coalescer_keeps_distinct_titles_separate():
 
 
 # ------------------------------------------------------------------- SlackNotifier
+
+
+async def test_both_reports_say_why_a_row_waits(capsys):
+    records = [
+        make_record("frames", state=AssetState.PARKED_APPROVAL, last_error=make_error("frame 1 split"),
+                    last_verdict=make_verdict()),
+        make_record("image", state=AssetState.PARKED_APPROVAL, last_verdict=make_verdict()),
+    ]
+    client = FakeSlackClient()
+    await SlackNotifier(channel="C1", client=client).morning_report({}, records)
+    await ConsoleNotifier().morning_report({}, records)
+    for text in (json.dumps(client.messages[0]["blocks"]), capsys.readouterr().out):
+        assert "frame 1 split" in text
+        assert f"failed: {make_verdict().failed_checks[0]}" in text
 
 
 async def test_slack_batch_started_sends_one_message():

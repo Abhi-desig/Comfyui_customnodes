@@ -172,6 +172,14 @@ def skip_reason(record: AssetRecord) -> str:
     return error_reason(record)
 
 
+def approval_reason(record: AssetRecord) -> str:
+    """Why a PARKED_APPROVAL row waits: the runner's own words first, because
+    for a sequence they name the frames."""
+    if record.last_error is not None:
+        return error_reason(record)
+    return skip_reason(record) if record.last_verdict is not None else "pending human review"
+
+
 def error_reason(record: AssetRecord) -> str:
     """Human-readable reason for a JUDGE_UNAVAILABLE / PERMANENT_ERROR record."""
     if record.last_error is not None:

@@ -304,30 +304,24 @@ def _needs_a_person(verdict: QCVerdict) -> bool:
     return _judge_was_split(verdict) or verdict.fix.action == "none"
 
 
-def _repeated_failure(counts: Counter[str], verdict: QCVerdict) -> ExecutionError | None:
+def _judged_but_parked(why: str) -> ExecutionError:
+    """The reason on a judged row that waits for a person. `comfyctl accept`
+    knows this type, so it still takes the image."""
+    return ExecutionError(prompt_id="", exception_type="RepeatedCheckFailure", exception_message=why)
+
+
+_SAME_IMAGE_AGAIN = (
+    "was rejected; the workflow has no seed the controller can change, so a retry would make the same image again"
+)
+
+
+def _repeated_failure(counts: Counter[str], verdict: QCVerdict) -> str | None:
     """Add this verdict's failed checks to `counts`; the reason to park once
     one has failed twice. `_`-prefixed pseudo-checks are about the judge, not
     the image, so they don't count."""
     counts.update({name for name in verdict.failed_checks if not name.startswith("_")})
     repeated = sorted(name for name, n in counts.items() if n >= 2)
-    if not repeated:
-        return None
-    return ExecutionError(
-        prompt_id="",
-        exception_type="RepeatedCheckFailure",
-        exception_message=f"failed the same check twice: {', '.join(repeated)}",
-    )
-
-
-def _same_image_again(what: str) -> ExecutionError:
-    """The reason to park instead of paying for a graph that was already
-    rejected. The same type as above, so `comfyctl accept` takes the image."""
-    return ExecutionError(
-        prompt_id="",
-        exception_type="RepeatedCheckFailure",
-        exception_message=f"the judge rejected {what}, and a retry would make the same one again: "
-        "the workflow has no seed the controller can change",
-    )
+    return f"failed the same check twice: {', '.join(repeated)}" if repeated else None
 
 
 # ------------------------------------------------------------------ the runner
@@ -659,8 +653,8 @@ class BatchRunner:
             if rejected is not None and patched in tried:
                 self._failed_checks.pop(asset.id, None)
                 await self.store.transition(
-                    asset.id, AssetState.PARKED_APPROVAL, error=_same_image_again("this image"), verdict=rejected,
-                    output_paths=rejected_paths,
+                    asset.id, AssetState.PARKED_APPROVAL, verdict=rejected, output_paths=rejected_paths,
+                    error=_judged_but_parked(f"this image {_SAME_IMAGE_AGAIN}"),
                 )
                 await self._mark_progress_and_check_milestones()
                 return
@@ -720,7 +714,8 @@ class BatchRunner:
             if repeated is not None or _needs_a_person(verdict):
                 del self._failed_checks[asset.id]  # an approved rerun starts clean
                 await self.store.transition(
-                    asset.id, AssetState.PARKED_APPROVAL, error=repeated, verdict=verdict,
+                    asset.id, AssetState.PARKED_APPROVAL, verdict=verdict,
+                    error=_judged_but_parked(repeated) if repeated is not None else None,
                     output_paths=outcome.output_paths,
                 )
                 await self._mark_progress_and_check_milestones()
@@ -1075,9 +1070,25 @@ class BatchRunner:
 
         frame_paths: dict[int, str] = {}
         attempt_counts: dict[int, int] = {}  # QC regenerations only: the planner's retry budget
-        frame_fixes: dict[int, FixProposal] = {}  # the judge's latest fix per frame
+        frame_verdicts: dict[int, QCVerdict] = {}  # the judge's latest rejection per frame
+        failed_frames: set[int] = set()
         submissions: Counter[int] = Counter()  # every submit, so no two share a job_key
         tried: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)  # per frame, as in _process_single
+
+        def all_frames() -> list[str]:
+            return [frame_paths[i] for i in range(frame_count)]
+
+        async def park_frame(i: int, why: str) -> None:
+            """Names every frame known to be bad: `accept` would keep them all."""
+            others = ", ".join(str(n) for n in sorted(failed_frames - {i}))
+            message = f"frame {i} {why}"
+            message += f"; also rejected: frame {others}" if others else ""
+            log.info("sequence.frame_needs_a_person", asset_id=asset.id, frame_index=i, reason=message)
+            await self.store.transition(
+                asset.id, AssetState.PARKED_APPROVAL, error=_judged_but_parked(message),
+                verdict=frame_verdicts.get(i), output_paths=all_frames(),
+            )
+            await self._mark_progress_and_check_milestones()
 
         async def generate_frame(i: int) -> bool:
             """Returns True on success. False means the sequence is finished
@@ -1086,10 +1097,11 @@ class BatchRunner:
             # Every regeneration gets its own seed, so it can't return the pixels
             # that just failed; derived, so a rerun after a crash repeats it.
             seed = (_first_seed(record) or 0) + i + attempt_counts.get(i, 0) * _FRAME_RESEED_STEP
-            patched = _apply_qc_fix(graph, frame_fixes.get(i, FixProposal()), asset=asset, seed=seed)
+            fix = frame_verdicts[i].fix if i in frame_verdicts else FixProposal()
+            patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
             if patched in tried[i]:
                 await self.store.transition(
-                    asset.id, AssetState.PARKED_APPROVAL, error=_same_image_again(f"frame {i}"),
+                    asset.id, AssetState.PARKED_APPROVAL, error=_judged_but_parked(f"frame {i} {_SAME_IMAGE_AGAIN}"),
                     output_paths=all_frames(),
                 )
                 await self._mark_progress_and_check_milestones()
@@ -1160,30 +1172,20 @@ class BatchRunner:
             if not await generate_frame(i):
                 return
 
-        def all_frames() -> list[str]:
-            return [frame_paths[i] for i in range(frame_count)]
-
-        async def park_frame(i: int, verdict: QCVerdict, error: ExecutionError | None) -> None:
-            log.info("sequence.frame_needs_a_person", asset_id=asset.id, frame_index=i, failed=verdict.failed_checks)
-            await self.store.transition(
-                asset.id, AssetState.PARKED_APPROVAL, error=error, verdict=verdict, output_paths=all_frames()
-            )
-            await self._mark_progress_and_check_milestones()
-
         failed_checks: defaultdict[int, Counter[str]] = defaultdict(Counter)  # per frame
-        failed_frames = set()
         for i in range(frame_count):
             verdict = await self._judge_or_park(asset, [frame_paths[i]], prompt_id="", all_paths=all_frames())
             if verdict is None:
                 await self._mark_progress_and_check_milestones()
                 return
-            if _judge_was_split(verdict):  # as for a single image: a person decides
-                await park_frame(i, verdict, None)
-                return
             if not verdict.passed:
                 failed_frames.add(i)
-                frame_fixes[i] = verdict.fix
+                frame_verdicts[i] = verdict
                 _repeated_failure(failed_checks[i], verdict)
+            if _judge_was_split(verdict):  # as for a single image: a person decides
+                rest = "" if i == frame_count - 1 else ", and the frames after it were never judged"
+                await park_frame(i, f"split the judge's votes{rest}")
+                return
 
         if self.frame_consistency is not None and frame_count >= 2:
             failed_frames |= self._check_sequence_consistency(asset, frame_paths, frame_count)
@@ -1202,13 +1204,9 @@ class BatchRunner:
                 await self._mark_progress_and_check_milestones()
                 return
             if plan.outcome == "parked":
-                await self.store.transition(
-                    asset.id, AssetState.PARKED_APPROVAL, output_paths=all_frames()
-                )
-                await self._mark_progress_and_check_milestones()
+                await park_frame(min(failed_frames), "was still rejected after its last retry")
                 return
 
-            newly_failed: set[int] = set()
             for step in plan.steps:
                 if isinstance(step, RegenerateFrame):
                     attempt_counts[step.frame_index] = attempt_counts.get(step.frame_index, 0) + 1
@@ -1222,15 +1220,14 @@ class BatchRunner:
                         await self._mark_progress_and_check_milestones()
                         return
                     if not verdict.passed:
+                        frame_verdicts[step.frame_index] = verdict
                         repeated = _repeated_failure(failed_checks[step.frame_index], verdict)
-                        if repeated is not None:
-                            repeated.exception_message = f"frame {step.frame_index} {repeated.exception_message}"
                         if repeated is not None or _judge_was_split(verdict):
-                            await park_frame(step.frame_index, verdict, repeated)
+                            await park_frame(step.frame_index, repeated or "split the judge's votes")
                             return
-                        newly_failed.add(step.frame_index)
-                        frame_fixes[step.frame_index] = verdict.fix
-                    elif self.frame_consistency is not None:
+                        continue
+                    failed_frames.discard(step.frame_index)
+                    if self.frame_consistency is not None:
                         # Design doc: "QC the new frame N against both N-1 and
                         # N+1" -- `_judge_or_park` above only re-scores frame N
                         # in isolation (JudgePort.judge() is frozen and has no
@@ -1252,8 +1249,7 @@ class BatchRunner:
                                     neighbor=neighbor,
                                     tripped=pair.tripped_signals,
                                 )
-                                newly_failed.add(step.frame_index)
-            failed_frames = newly_failed
+                                failed_frames.add(step.frame_index)
 
     def _check_sequence_consistency(
         self, asset: Asset, frame_paths: dict[int, str], frame_count: int

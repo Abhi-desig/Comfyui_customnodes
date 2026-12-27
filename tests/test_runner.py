@@ -1375,6 +1375,24 @@ async def test_a_split_judge_parks_the_sequence_instead_of_paying_for_a_frame(tm
         await store.close()
 
 
+async def test_a_parked_sequence_names_its_bad_and_unjudged_frames(tmp_path):
+    """The row said only `_low_confidence`, and `accept` keeps every frame."""
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))  # frame 0
+    judge.queue_fail(name="_low_confidence", fix=FixProposal(action="reseed"))  # frame 1
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), judge, tmp_path / "s.db", concurrency=1)
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=4)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert rec.last_error.exception_message == (
+            "frame 1 split the judge's votes, and the frames after it were never judged; also rejected: frame 0"
+        )
+        await store.accept("s0")
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("kind", list(AssetKind))
 async def test_regenerate_makes_a_different_image_under_a_new_job_key(tmp_path, kind):
     """M8 + H12: it remade the rejected image, from the same seed and job_key."""

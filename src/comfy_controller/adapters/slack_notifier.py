@@ -30,6 +30,7 @@ from ..reporting import (
     AlertCoalescer,
     FailureRateRow,
     MorningReport,
+    approval_reason,
     build_morning_report,
     error_reason,
     flagged_frame_paths,
@@ -222,7 +223,10 @@ def _render_morning_report_blocks(report: MorningReport) -> list[Block]:
     blocks.append(SectionBlock(text=MarkdownTextObject(text=f"*Completed:* {report.completed_count}{folder_line}")))
 
     if report.awaiting_approval:
-        lines = "\n".join(f"- `{mrkdwn_escape(r.asset.id)}`" for r in report.awaiting_approval[:_MAX_LISTED])
+        lines = "\n".join(
+            f"- `{mrkdwn_escape(r.asset.id)}`: {mrkdwn_escape(approval_reason(r))}"
+            for r in report.awaiting_approval[:_MAX_LISTED]
+        )[:2900]  # Slack refuses a section over 3000 characters
         blocks += [
             DividerBlock(),
             SectionBlock(
