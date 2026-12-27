@@ -300,7 +300,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
     if chosen is None:
         print(f"\nNo model is proven to miss less than {args.target:.0%} on every check. No model was approved.")
         if out.exists():
-            print(f"{out} is from an earlier run and was not changed. Delete it if you no longer trust it.")
+            approved = (yaml.safe_load(out.read_text()) or {}).get("model")
+            if approved in models:
+                out.unlink()
+                print(f"Deleted {out}: it approved {approved}, which this run does not support.")
+            else:
+                print(f"{out} still approves {approved}, which was not part of this run.")
         return 1
     model, count, rows = chosen
     result = {

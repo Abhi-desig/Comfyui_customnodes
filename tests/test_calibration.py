@@ -41,19 +41,36 @@ RUBRIC = {
 
 class FakeClient:
     """Answers with the human label, except that a model in `blind` passes everything.
-    `fail_after` makes every later call crash, like a killed process."""
+    `fail_after` makes every later call crash, like a killed process. `refuse_after`
+    limits how many calls a model answers. `split` is the three votes a model gives
+    on every check a person failed."""
 
-    def __init__(self, truth: dict[bytes, dict[str, bool]], *, blind: tuple[str, ...] = (), fail_after: int | None = None):
+    def __init__(
+        self,
+        truth: dict[bytes, dict[str, bool]],
+        *,
+        blind: tuple[str, ...] = (),
+        fail_after: int | None = None,
+        refuse_after: dict[str, int] | None = None,
+        split: dict[str, list[bool]] | None = None,
+    ):
         self.messages = self
         self.truth, self.blind, self.fail_after = truth, blind, fail_after
+        self.refuse_after, self.split = refuse_after or {}, split or {}
         self.calls: Counter[str] = Counter()
+        self.votes: Counter[tuple[str, bytes]] = Counter()
 
     async def create(self, *, model: str, messages: list[dict[str, Any]], **_: Any) -> Any:
         if self.fail_after is not None and self.calls.total() >= self.fail_after:
             raise KeyboardInterrupt
         self.calls[model] += 1
+        if self.calls[model] > self.refuse_after.get(model, self.calls[model]):
+            return SimpleNamespace(stop_reason="refusal", content=[], usage=None)
         image = base64.b64decode(messages[0]["content"][0]["source"]["data"])
         labels = {c: True for c in CHECKS} if model in self.blind else self.truth[image]
+        if model in self.split:
+            labels = {c: p or self.split[model][self.votes[model, image]] for c, p in labels.items()}
+            self.votes[model, image] += 1
         checks = [CheckResult(name=c, evidence="described in enough detail", passed=p) for c, p in labels.items()]
         text = SimpleNamespace(type="text", text=QCVerdict(checks=checks).model_dump_json())
         return SimpleNamespace(stop_reason="end_turn", content=[text], usage=None)
@@ -140,6 +157,26 @@ def test_no_model_qualifies(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
 
     assert not s.out.exists()
     assert "No model was approved" in capsys.readouterr().out
+
+
+def test_disproved_approval_is_deleted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+
+    assert s.run(FakeClient(s.truth, blind=(CHEAP, DEAR)), "--yes") == 1
+
+    assert not s.out.exists()
+    assert f"Deleted {s.out}" in capsys.readouterr().out
+
+
+def test_approval_of_a_model_not_in_this_run_is_kept(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": DEAR}))
+
+    assert s.run(FakeClient(s.truth, blind=(CHEAP,)), "--yes", "--models", CHEAP) == 1
+
+    assert yaml.safe_load(s.out.read_text()) == {"model": DEAR}
+    assert f"still approves {DEAR}" in capsys.readouterr().out
 
 
 def test_too_few_failures_is_unknown_not_a_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
