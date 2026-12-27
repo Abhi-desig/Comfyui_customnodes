@@ -32,3 +32,6 @@ build-backend = "hatchling.build"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# comfyui_guard_node/ lives at the repo root, not in src/: plain `pytest` (CI)
+# doesn't put the root on sys.path the way `python -m pytest` does.
+pythonpath = ["."]
