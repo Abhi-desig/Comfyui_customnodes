@@ -639,7 +639,9 @@ class BatchRunner:
             await self._finish_unloadable_workflow(asset, exc)
             return
 
-        if record.last_verdict is not None and asset.id not in self._failed_checks:
+        if record.last_verdict is None:  # new, regenerated or edited: a fresh start
+            self._failed_checks.pop(asset.id, None)
+        elif asset.id not in self._failed_checks:
             _repeated_failure(self._failed_checks[asset.id], record.last_verdict)
 
         seed = _first_seed(record)

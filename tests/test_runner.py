@@ -1172,6 +1172,25 @@ async def test_failed_checks_are_counted_across_a_requeue_but_pseudo_checks_neve
         await store.close()
 
 
+async def test_regenerate_during_a_run_forgets_the_old_failed_checks(tmp_path, monkeypatch):
+    """C8: one failure before `regenerate` and one after it is not "the same check twice"."""
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", ())
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    judge.queue_unavailable()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), judge, tmp_path / "s.db", concurrency=1)
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path))]), timeout=10.0)
+        assert read_all_records(store)[0].state is AssetState.JUDGE_UNAVAILABLE
+        await store.requeue_for_regeneration("a0")
+        runner._stop_event.clear()  # stands in for a run that is still going
+        await runner._process_single(await store.claim_next(job_key_fn=runner._job_key_fn))
+        assert read_all_records(store)[0].state is AssetState.SAVED
+    finally:
+        await store.close()
+
+
 async def test_halts_and_crashes_do_not_use_up_retries(tmp_path):
     """M16: after two interrupted claims, an asset's first unknown error went
     straight to SKIPPED_REVIEW instead of getting its one retry."""
