@@ -185,7 +185,7 @@ For a set of frames, add `kind: sequence` and `frame_count`.
 |---|---|
 | ComfyUI's own samplers, one or several (SD, SDXL with a refiner, Flux) | Every sampler that leads to the saved image gets the seed. The prompt goes into the positive text. |
 | A custom sampler | Its seed can't be changed. If a retry would make the same image again, a rejected image waits for a person instead. Preflight warns (`workflow_seed`). |
-| Two different texts combined, or a custom sampler or text node | Preflight fails (`manifest_prompt`) if a row has a `prompt`, because it can't tell which text to replace. In ComfyUI, title the right node `prompt` (one of ComfyUI's own text encoders, or its own text box feeding a custom node) and export the workflow again. |
+| Two different texts combined, or a custom sampler or text node | Preflight fails (`manifest_prompt`) if a row has a `prompt`, because it can't tell which text to replace. In ComfyUI, title every node that takes the prompt `prompt` (ComfyUI's own text encoders, or its own text box feeding a custom node), a refiner's too but never the negative one, and export the workflow again. |
 
 ## Will it finish? `comfyctl plan`
 
