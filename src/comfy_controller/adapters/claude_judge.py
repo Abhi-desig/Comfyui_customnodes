@@ -6,9 +6,9 @@ rationale, this is the short version):
 
   1. Binary checks, not a 1-10 score — see config/rubric.yaml.
   2. Evidence before verdict — `CheckResult` (models.py, frozen) already
-     declares `evidence` before `passed`; we send that exact schema to
-     `messages.parse(output_format=QCVerdict)` so the model is structurally
-     forced to write evidence before it can commit to a verdict (G-Eval).
+     declares `evidence` before `passed`; we send that exact schema as
+     `output_config.format`, so the model is structurally forced to write
+     evidence before it can commit to a verdict (G-Eval).
   3. Enumerated fix actions only, validated and clamped — `_combine_fix()`.
   4. Self-consistency N=3 majority vote, with a `low_confidence` signal for a
      genuine split — `_combine()`.
@@ -39,6 +39,7 @@ from typing import Any
 import anthropic
 import structlog
 import yaml
+from pydantic import ValidationError
 
 from ..config import ConfigError
 from ..models import Asset, CheckResult, FixAction, FixProposal, QCVerdict
@@ -268,7 +269,7 @@ class ClaudeJudge:
         sleep: Any = asyncio.sleep,
     ) -> None:
         """`client` is an `anthropic.AsyncAnthropic`-shaped object (only
-        `.messages.parse(...)` is used) — tests inject a fake. `sleep` is
+        `.messages.create(...)` is used) — tests inject a fake. `sleep` is
         injectable so retry-backoff tests don't actually block."""
         self._client = client
         self._config = config
@@ -342,8 +343,19 @@ class ClaudeJudge:
         image_blocks = [_encode_image_block(p) for p in image_paths]
         n = max(1, self._config.self_consistency_n)
 
-        samples = await asyncio.gather(*[self._call_once(asset, image_blocks) for _ in range(n)])
-        return self._combine(list(samples))
+        results = await asyncio.gather(
+            *[self._call_once(asset, image_blocks) for _ in range(n)], return_exceptions=True
+        )
+        samples = [r for r in results if isinstance(r, QCVerdict)]
+        errors = [r for r in results if isinstance(r, BaseException)]
+        for exc in errors:
+            if not isinstance(exc, JudgeUnavailable):
+                raise exc
+        if len(samples) <= n / 2:
+            raise errors[0]
+        if errors:
+            log.warning("judge.votes_lost", asset_id=asset.id, lost=len(errors), of=n, first_error=str(errors[0]))
+        return self._combine(samples)
 
     # ------------------------------------------------------------------- one call
 
@@ -352,14 +364,17 @@ class ClaudeJudge:
         while True:
             attempt += 1
             try:
-                response = await self._client.messages.parse(
+                # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
+                response = await self._client.messages.create(
                     model=self._config.model,
                     max_tokens=self._config.max_tokens,
                     system=self._system_blocks,
                     thinking={"type": "adaptive"},
-                    output_config={"effort": self._config.effort},
+                    output_config={
+                        "effort": self._config.effort,
+                        "format": {"type": "json_schema", "schema": anthropic.transform_schema(QCVerdict)},
+                    },
                     messages=[{"role": "user", "content": self._user_content(asset, image_blocks)}],
-                    output_format=QCVerdict,
                 )
             except anthropic.RateLimitError as exc:
                 retry_after = _retry_after_seconds(exc, default=self._config.retry_after_default_s)
@@ -391,21 +406,16 @@ class ClaudeJudge:
                 raise JudgeUnavailable(f"judge API error ({exc.status_code}): {exc.message}") from exc
             break
 
-        if response.stop_reason == "refusal":
-            raise JudgeUnavailable("judge refused to respond (stop_reason=refusal)")
-        if response.stop_reason == "max_tokens":
-            raise JudgeUnavailable("judge response truncated (stop_reason=max_tokens)")
+        self.cost.record(self._config.model, response.usage)  # first: an unusable reply is billed too
 
-        verdict = response.parsed_output
-        if verdict is None:
-            raise JudgeUnavailable("judge response failed structured-output validation")
+        if response.stop_reason != "end_turn":  # refusal, max_tokens, schema_enforcement_failed, ...
+            raise JudgeUnavailable(f"judge gave no complete answer (stop_reason={response.stop_reason})")
+        try:
+            verdict = QCVerdict.model_validate_json("".join(b.text for b in response.content if b.type == "text"))
+        except ValidationError as exc:
+            raise JudgeUnavailable("judge response failed structured-output validation") from exc
 
         self._validate_content(verdict)
-
-        usage = getattr(response, "usage", None)
-        if usage is not None:
-            self.cost.record(self._config.model, usage)
-
         return verdict
 
     def _validate_content(self, verdict: QCVerdict) -> None:

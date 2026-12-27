@@ -1,7 +1,7 @@
 """Tests for adapters/claude_judge.py and adapters/prefilter.py.
 
 No real API calls: `_FakeMessages` stands in for `client.messages`, playing
-back scripted `parse()` results (including real `anthropic.*` exception
+back scripted `create()` results (including real `anthropic.*` exception
 instances) in call order. Self-consistency assertions are written to be
 order-independent — `asyncio.gather` does not guarantee which coroutine
 drains which queued response first, and majority vote only cares about the
@@ -14,6 +14,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -113,14 +114,18 @@ class _FakeUsage:
 
 @dataclass
 class _FakeResponse:
-    parsed_output: QCVerdict | None
+    text: str
     stop_reason: str = "end_turn"
     usage: Any = field(default_factory=_FakeUsage)
+
+    @property
+    def content(self) -> list[Any]:
+        return [SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=self.text)]
 
 
 class _FakeMessages:
     """Stands in for `client.messages`. Queue verdicts, responses, or
-    exceptions; `parse()` plays them back in the order `.popleft()` drains
+    exceptions; `create()` plays them back in the order `.popleft()` drains
     them (see module docstring on why tests don't depend on which coroutine
     gets which item under concurrent `asyncio.gather`)."""
 
@@ -128,7 +133,7 @@ class _FakeMessages:
         self.queue: deque[Any] = deque(items)
         self.call_count = 0
 
-    async def parse(self, **kwargs: Any) -> _FakeResponse:
+    async def create(self, **kwargs: Any) -> _FakeResponse:
         self.call_count += 1
         if not self.queue:
             raise AssertionError("fake judge client called more times than scripted")
@@ -137,7 +142,7 @@ class _FakeMessages:
             raise item
         if isinstance(item, _FakeResponse):
             return item
-        return _FakeResponse(parsed_output=item)  # bare QCVerdict shorthand
+        return _FakeResponse(item.model_dump_json())  # bare QCVerdict shorthand
 
 
 class _FakeClient:
@@ -304,16 +309,44 @@ async def test_529_backs_off_harder_than_429(asset: Asset, clean_image: Path) ->
     assert client.messages.call_count == 2
 
 
-async def test_refusal_raises_judge_unavailable(asset: Asset, clean_image: Path) -> None:
-    judge, _ = make_judge([_FakeResponse(parsed_output=None, stop_reason="refusal")])
+@pytest.mark.parametrize(
+    ("reply", "match"),
+    [
+        (_FakeResponse("", stop_reason="refusal"), "refusal"),
+        (_FakeResponse('{"checks": [{"name": "subj', stop_reason="max_tokens"), "max_tokens"),
+        (_FakeResponse('{"checks": [{"name": "subj'), "validation"),
+        (_FakeResponse(QCVerdict(checks=[]).model_dump_json()), "missing required checks"),
+    ],
+)
+async def test_unusable_reply_raises_judge_unavailable_but_is_still_billed(
+    asset: Asset, clean_image: Path, reply: _FakeResponse, match: str
+) -> None:
+    judge, _ = make_judge([reply])
+    with pytest.raises(JudgeUnavailable, match=match):
+        await judge.judge(asset, [clean_image])
+    assert judge.cost.calls == 1
+    assert judge.cost.total_usd > 0
+
+
+async def test_one_lost_vote_keeps_the_other_two(asset: Asset, clean_image: Path) -> None:
+    refused = _FakeResponse("", stop_reason="refusal")
+    judge, _ = make_judge([refused, all_pass(), all_pass()], make_config(self_consistency_n=3))
+    assert (await judge.judge(asset, [clean_image])).passed
+    assert judge.cost.calls == 3
+
+
+async def test_one_lost_vote_and_a_split_is_low_confidence(asset: Asset, clean_image: Path) -> None:
+    refused = _FakeResponse("", stop_reason="refusal")
+    judge, _ = make_judge([refused, all_pass(), with_failure("anatomy_correct")], make_config(self_consistency_n=3))
+    assert (await judge.judge(asset, [clean_image])).failed_checks == ["anatomy_correct", "_low_confidence"]
+
+
+async def test_no_majority_left_raises_judge_unavailable(asset: Asset, clean_image: Path) -> None:
+    refused = _FakeResponse("", stop_reason="refusal")
+    judge, _ = make_judge([refused, all_pass(), refused], make_config(self_consistency_n=3))
     with pytest.raises(JudgeUnavailable, match="refusal"):
         await judge.judge(asset, [clean_image])
-
-
-async def test_truncation_raises_judge_unavailable(asset: Asset, clean_image: Path) -> None:
-    judge, _ = make_judge([_FakeResponse(parsed_output=all_pass(), stop_reason="max_tokens")])
-    with pytest.raises(JudgeUnavailable, match="max_tokens"):
-        await judge.judge(asset, [clean_image])
+    assert judge.cost.calls == 3
 
 
 async def test_missing_required_check_raises_judge_unavailable(asset: Asset, clean_image: Path) -> None:
