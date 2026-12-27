@@ -77,6 +77,7 @@ class RubricCheck:
     question: str
     required: bool = True
     exemplar_images: tuple[Path, ...] = ()
+    decided_by: str = "judge"  # or "code": measured by prefilter.decide, and Claude isn't asked
 
 
 @dataclass(frozen=True)
@@ -119,11 +120,19 @@ class RubricConfig:
                 question=c["question"],
                 required=bool(c.get("required", True)),
                 exemplar_images=tuple(base_dir / p for p in c.get("exemplar_images", ())),
+                decided_by=c.get("decided_by", "judge"),
             )
             for c in raw.get("checks") or ()
         )
         if not any(c.required for c in checks):
             raise ConfigError("rubric has no `required: true` check, so nothing could ever fail an image")
+
+        prefilter_config = PrefilterConfig.from_dict(raw.get("prefilter"))
+        for c in checks:
+            if c.decided_by not in ("code", "judge"):
+                raise ConfigError(f"check {c.name!r}: `decided_by` must be code or judge, not {c.decided_by!r}")
+            if c.decided_by == "code" and (why_not := prefilter.why_code_cannot_decide(c.name, prefilter_config)):
+                raise ConfigError(f"check {c.name!r} cannot be `decided_by: code`: {why_not}")
 
         fix_raw = raw.get("fix", {})
         bounds = {
@@ -166,7 +175,7 @@ class RubricConfig:
             fix_bounds=bounds,
             slot_allowlist=slot_allowlist,
             max_fix_text_length=int(fix_raw.get("max_text_length", 280)),
-            prefilter=PrefilterConfig.from_dict(raw.get("prefilter")),
+            prefilter=prefilter_config,
             pricing=pricing_raw,
             cache_read_multiplier=cache_read_multiplier,
             cache_write_multiplier=cache_write_multiplier,
@@ -300,6 +309,7 @@ class ClaudeJudge:
             cache_read_multiplier=config.cache_read_multiplier,
             cache_write_multiplier=config.cache_write_multiplier,
         )
+        self._asked = tuple(c for c in config.checks if c.decided_by == "judge")
         # Built once, from static config only — see the module docstring on
         # why nothing per-asset (ids, timestamps, uuids) may ever enter this.
         self._system_blocks = self._build_system_blocks()
@@ -320,7 +330,7 @@ class ClaudeJudge:
             "",
             "Rubric checks (answer every single one, using exactly these names):",
         ]
-        for i, check in enumerate(self._config.checks, 1):
+        for i, check in enumerate(self._asked, 1):
             tag = "required" if check.required else "optional — does not block on its own"
             lines.append(f"{i}. [{check.name}] ({tag}) {check.question}")
         lines += [
@@ -337,7 +347,7 @@ class ClaudeJudge:
         system_text = "\n".join(lines)
 
         blocks: list[dict[str, Any]] = [{"type": "text", "text": system_text}]
-        for check in self._config.checks:
+        for check in self._asked:
             for image_path in check.exemplar_images:
                 blocks.append({"type": "text", "text": f"Exemplar for check '{check.name}':"})
                 blocks.append(_encode_image_block(image_path, self._config.max_image_edge_px))
@@ -373,6 +383,11 @@ class ClaudeJudge:
                 critique="Rejected by the deterministic prefilter — the judge API was not called.",
             )
 
+        measured = [
+            prefilter.decide(c.name, image_paths, self._config.prefilter)
+            for c in self._config.checks
+            if c.decided_by == "code"
+        ]
         content = self._user_content(asset, [_encode_image_block(p, self._config.max_image_edge_px) for p in image_paths])
         n = max(1, self._config.self_consistency_n)
 
@@ -388,7 +403,10 @@ class ClaudeJudge:
             raise JudgeUnavailable(f"judge gave an unreadable reply: {errors[0]!r}") from errors[0]
         if errors:
             log.warning("judge.votes_lost", asset_id=asset.id, lost=len(errors), of=n, first_error=repr(errors[0]))
-        return self._combine(samples)
+        asked = {c.name for c in self._asked}
+        return self._combine(
+            [s.model_copy(update={"checks": [c for c in s.checks if c.name in asked] + measured}) for s in samples]
+        )
 
     # ------------------------------------------------------------------- one call
 
@@ -433,7 +451,7 @@ class ClaudeJudge:
         response the schema itself can't rule out: missing required checks,
         or evidence that's empty/templated (defeats the whole G-Eval point)."""
         present = {c.name for c in verdict.checks}
-        missing = self._config.required_check_names - present
+        missing = {c.name for c in self._asked if c.required} - present
         if missing:
             raise JudgeUnavailable(f"judge response missing required checks: {sorted(missing)}")
 
@@ -496,6 +514,10 @@ class ClaudeJudge:
             )
 
         fix = self._combine_fix(samples)
+        failed = {c.name for c in combined_checks if not c.passed}
+        if failed and failed <= {c.name for c in self._config.checks if c.decided_by == "code"}:
+            # Claude wasn't asked about these, so it proposed no fix, and "none" would park the image untried.
+            fix = FixProposal(action="reseed")
 
         critique_parts = [s.critique.strip() for s in samples if s.critique.strip()]
         if optional_summary:

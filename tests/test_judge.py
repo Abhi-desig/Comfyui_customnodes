@@ -14,6 +14,7 @@ import asyncio
 import base64
 import io
 import json
+import sys
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -444,6 +445,103 @@ async def test_prefilter_rejection_skips_the_api_entirely(asset: Asset, tmp_path
     assert client.messages.call_count == 0
     assert any(name.startswith("prefilter_") for name in verdict.failed_checks)
     assert "not called" in verdict.critique
+
+
+# ------------------------------------------------------ checks decided by code
+
+
+def _code_rubric(name: str, **prefilter: Any) -> RubricConfig:
+    """`name` is measured by code, `anatomy_correct` is asked."""
+    return RubricConfig.from_dict(
+        {
+            "checks": [
+                {"name": name, "question": "MEASURED QUESTION?", "decided_by": "code"},
+                {"name": "anatomy_correct", "question": "Any anatomy errors?"},
+            ],
+            "self_consistency": {"n": 1},
+            "prefilter": {"max_palette_distance": 0, **prefilter},
+            "pricing": {"claude-opus-5": {"input_per_mtok": 5.0, "output_per_mtok": 25.0}},
+        },
+        base_dir=Path(),
+    )
+
+
+def _anatomy(passed: bool, **verdict_kwargs: Any) -> QCVerdict:
+    evidence = "five fingers on each hand" if passed else "six fingers on the left hand"
+    return QCVerdict(checks=[CheckResult(name="anatomy_correct", evidence=evidence, passed=passed)], **verdict_kwargs)
+
+
+@pytest.fixture()
+def blown_out(tmp_path: Path) -> Path:
+    """Clears the pre-check, but a third of it is pure white."""
+    path = tmp_path / "blown.png"
+    _make_clean_image(path)
+    with Image.open(path) as img:
+        img.paste((255, 255, 255), (30, 60, 226, 172))
+        img.save(path)
+    return path
+
+
+async def test_a_code_decided_check_is_not_asked_but_is_in_the_verdict(asset: Asset, clean_image: Path) -> None:
+    # A reply that answers it anyway doesn't get a say.
+    reply = _anatomy(True)
+    reply.checks.append(CheckResult(name="lighting_quality", evidence="far too dark to see", passed=False))
+    judge, client = make_judge([reply], _code_rubric("lighting_quality"))
+    verdict = await judge.judge(asset, [clean_image])
+
+    assert "lighting_quality" not in json.dumps(client.messages.requests[0]["system"])
+    assert "MEASURED QUESTION" not in json.dumps(client.messages.requests[0]["system"])
+    assert verdict.passed
+    assert [c.name for c in verdict.checks] == ["lighting_quality", "anatomy_correct"]
+    assert "blown out or crushed" in verdict.checks[0].evidence
+
+
+async def test_a_failed_code_check_fails_the_image_and_tries_a_new_seed(asset: Asset, blown_out: Path) -> None:
+    judge, _ = make_judge([_anatomy(True)], _code_rubric("lighting_quality"))
+    verdict = await judge.judge(asset, [blown_out])
+    assert (verdict.failed_checks, verdict.fix.action) == (["lighting_quality"], "reseed")
+
+    # Claude also found a problem, one it says no new image can fix: that stands.
+    judge, _ = make_judge([_anatomy(False)], _code_rubric("lighting_quality"))
+    verdict = await judge.judge(asset, [blown_out])
+    assert (verdict.failed_checks, verdict.fix.action) == (["lighting_quality", "anatomy_correct"], "none")
+
+
+async def test_every_image_has_to_pass_a_code_check(asset: Asset, clean_image: Path, blown_out: Path) -> None:
+    judge, _ = make_judge([_anatomy(True)], _code_rubric("lighting_quality"))
+    assert (await judge.judge(asset, [blown_out, clean_image])).failed_checks == ["lighting_quality"]
+
+
+def test_a_code_palette_check_without_its_library_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "skimage", None)  # makes `import skimage` fail
+    monkeypatch.setitem(sys.modules, "skimage.color", None)
+    with pytest.raises(ConfigError, match=r"comfy-controller\[checks\]"):
+        _code_rubric("brand_palette_match", brand_palette_rgb=[[26, 35, 126]])
+
+
+@pytest.mark.parametrize(
+    ("check", "match"),
+    [
+        ({"name": "anatomy_correct", "decided_by": "code"}, "code can only measure"),
+        ({"name": "brand_palette_match", "decided_by": "code"}, "brand_palette_rgb` is empty"),
+        ({"name": "lighting_quality", "decided_by": "haiku"}, "must be code or judge"),
+    ],
+)
+def test_a_check_code_cannot_decide_is_refused(check: dict[str, Any], match: str) -> None:
+    with pytest.raises(ConfigError, match=match):
+        RubricConfig.from_dict({"checks": [{"question": "?", **check}]}, base_dir=Path())
+
+
+async def test_code_measures_the_palette(asset: Asset, clean_image: Path) -> None:
+    pytest.importorskip("skimage", reason="needs the `checks` extra")
+    for brand, passed in ([130, 130, 130], True), ([255, 60, 200], False):
+        judge, _ = make_judge([_anatomy(True)], _code_rubric("brand_palette_match", brand_palette_rgb=[brand]))
+        assert (await judge.judge(asset, [clean_image])).passed is passed
+
+
+def test_the_project_rubric_leaves_every_check_to_the_judge() -> None:
+    config = RubricConfig.from_yaml(Path(__file__).resolve().parents[1] / "config" / "rubric.yaml")
+    assert {c.decided_by for c in config.checks} == {"judge"}
 
 
 async def test_no_images_fails_without_an_api_call(asset: Asset) -> None:

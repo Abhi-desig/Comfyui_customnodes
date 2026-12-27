@@ -17,6 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "hypothesis>=6.112"]
+# Only for a brand_palette_match check marked `decided_by: code` in the rubric.
+checks = ["scikit-image>=0.22"]
 # Heavy, optional -- adapters/frame_consistency.py runs a pure numpy/Pillow
 # fallback with none of these installed. Install this extra to get the real
 # CLIP-embedding / LPIPS signals instead of the fallback proxies.

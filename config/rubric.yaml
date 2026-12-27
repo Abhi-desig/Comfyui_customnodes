@@ -123,6 +123,21 @@ fix:
 #                          false = still asked and reported, but never blocks
 #                          on its own (use this for subjective/nice-to-have
 #                          checks, e.g. "is this scroll-stopping?")
+#   decided_by             judge = ask Claude (the default)
+#                          code  = measure the pixels instead; free, and the
+#                          same answer every time. Only two checks can be:
+#                            brand_palette_match  average colour against
+#                              `brand_palette_rgb`. Needs
+#                              pip install "comfy-controller[checks]"
+#                            lighting_quality     share of blown-out or
+#                              crushed pixels. It can't see whether the light
+#                              looks natural, and a white studio backdrop
+#                              counts as blown out.
+#                          The limits are under `prefilter:` below. They are
+#                          starting points, not measured on real images, so
+#                          compare them with your labels first
+#                          (docs/calibration.md). Switching changes which
+#                          images pass.
 #   exemplar_images        optional list of image paths (relative to this
 #                          file) showing a clear PASS for this specific check
 #   exemplar_fail_images   optional list of image paths showing a clear FAIL
@@ -223,6 +238,9 @@ prefilter:
   max_palette_distance: 140.0         # euclidean RGB distance; 0 disables the check
   edge_margin_fraction: 0.02          # border band width, as a fraction of min(w, h)
   edge_density_threshold: 0.35        # fraction of that band that must read as "not background"
+  # Limits for checks marked `decided_by: code`; unused while there are none.
+  max_palette_delta_e: 30.0           # CIEDE2000; for scale, a beige room is about 31 from the palette above
+  max_clipped_fraction: 0.2           # share of pixels blown out (250+) or crushed (5 or less)
 
 # Deterministic frame-to-frame consistency checker for SEQUENCE assets
 # (adapters/frame_consistency.py). Runs on every adjacent frame pair -- no

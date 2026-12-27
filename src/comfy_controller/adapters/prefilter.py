@@ -12,6 +12,7 @@ spent only on judgement calls that actually need judgement.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,9 @@ class PrefilterConfig:
     max_palette_distance: float = 140.0
     edge_margin_fraction: float = 0.02
     edge_density_threshold: float = 0.35
+    # Only used by rubric checks marked `decided_by: code`.
+    max_palette_delta_e: float = 30.0
+    max_clipped_fraction: float = 0.2
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> PrefilterConfig:
@@ -50,6 +54,8 @@ class PrefilterConfig:
             max_palette_distance=float(raw.get("max_palette_distance", 140.0)),
             edge_margin_fraction=float(raw.get("edge_margin_fraction", 0.02)),
             edge_density_threshold=float(raw.get("edge_density_threshold", 0.35)),
+            max_palette_delta_e=float(raw.get("max_palette_delta_e", 30.0)),
+            max_clipped_fraction=float(raw.get("max_clipped_fraction", 0.2)),
         )
 
 
@@ -203,3 +209,70 @@ def evaluate(image_paths: list[Path], config: PrefilterConfig) -> list[CheckResu
         for name, msgs in failures.items()
         if msgs
     ]
+
+
+# ------------------------------------------- rubric checks decided by code
+
+
+def palette_delta_e(color: tuple[int, int, int], palette: tuple[tuple[int, int, int], ...]) -> float:
+    """CIEDE2000 distance to the nearest brand colour: unlike `palette_distance`,
+    equal numbers look equally far apart to a person."""
+    from skimage.color import deltaE_ciede2000, rgb2lab  # the optional `checks` extra
+
+    lab = rgb2lab(np.array([color, *palette], dtype=np.float64) / 255.0)
+    return float(deltaE_ciede2000(lab[:1], lab[1:]).min())
+
+
+def clipped_fraction(image: Image.Image) -> float:
+    """Share of pixels too bright (250 and up) or too dark (5 and below) to hold detail."""
+    gray = _to_gray(image)
+    return float(((gray >= 250) | (gray <= 5)).mean())
+
+
+def _palette_match(image: Image.Image, config: PrefilterConfig) -> tuple[bool, str]:
+    color = dominant_color(image)
+    distance = palette_delta_e(color, config.brand_palette_rgb)
+    return (
+        distance <= config.max_palette_delta_e,
+        f"average colour {color} is CIEDE2000 {distance:.1f} from the brand palette (max {config.max_palette_delta_e})",
+    )
+
+
+def _exposure(image: Image.Image, config: PrefilterConfig) -> tuple[bool, str]:
+    clipped = clipped_fraction(image)
+    return (
+        clipped <= config.max_clipped_fraction,
+        f"{clipped:.1%} of the pixels are blown out or crushed (max {config.max_clipped_fraction:.1%})",
+    )
+
+
+# Rubric check name -> how code measures it.
+CODE_CHECKS: dict[str, Callable[[Image.Image, PrefilterConfig], tuple[bool, str]]] = {
+    "brand_palette_match": _palette_match,
+    "lighting_quality": _exposure,
+}
+
+
+def why_code_cannot_decide(name: str, config: PrefilterConfig) -> str | None:
+    """Asked when the rubric loads, so a check can't turn out to be unmeasurable mid-batch."""
+    if name not in CODE_CHECKS:
+        return f"code can only measure {', '.join(CODE_CHECKS)}"
+    if name == "brand_palette_match":
+        if not config.brand_palette_rgb:
+            return "`prefilter: brand_palette_rgb` is empty"
+        try:
+            import skimage.color  # noqa: F401
+        except ImportError:
+            return 'scikit-image is not installed; run: pip install "comfy-controller[checks]"'
+    return None
+
+
+def decide(name: str, image_paths: list[Path], config: PrefilterConfig) -> CheckResult:
+    """The code's answer to one rubric check. Every image has to pass."""
+    passed, evidence = True, []
+    for path in image_paths:
+        with Image.open(path) as img:
+            ok, measured = CODE_CHECKS[name](img, config)
+        passed = passed and ok
+        evidence.append(f"{path.name}: {measured}")
+    return CheckResult(name=name, evidence="; ".join(evidence), passed=passed)
