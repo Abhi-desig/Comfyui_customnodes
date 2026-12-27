@@ -865,6 +865,16 @@ async def test_failed_frame_is_regenerated_with_its_fix_and_a_new_repeatable_see
     assert await run_once("b.db") == first
 
 
+def test_a_steps_fix_goes_to_the_sampler_that_makes_the_image():
+    """A leftover KSampler listed first took it, so the same job was sent again."""
+    graph = {"old": {"class_type": "KSampler", "inputs": {"steps": 20}},
+             "s": {"class_type": "KSampler", "inputs": {"steps": 20}},
+             "out": {"class_type": "SaveImage", "inputs": {"images": ["s", 0]}}}
+    fix = FixProposal(action="adjust_steps", delta=5)
+    patched = _apply_qc_fix(graph, fix, asset=Asset(id="a", workflow="w"), seed=None)
+    assert (patched["old"]["inputs"]["steps"], patched["s"]["inputs"]["steps"]) == (20, 25)
+
+
 async def test_a_fix_that_changes_nothing_reseeds_instead_of_remaking_the_image(tmp_path):
     """H12, single images: the same steps fix twice, or a slot with no node,
     left the graph exactly as the one just rejected."""

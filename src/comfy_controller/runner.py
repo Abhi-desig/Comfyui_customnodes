@@ -33,7 +33,9 @@ from typing import Any, Callable
 
 import structlog
 
-from .adapters.comfy_http import ComfyValidationError, graph_hash, outcome_from_history, patch_graph, positive_text_nodes, seed_inputs
+from .adapters.comfy_http import (
+    ComfyValidationError, graph_hash, outcome_from_history, patch_graph, positive_text_nodes, seed_inputs, used_nodes,
+)
 from .adapters.frame_consistency import FrameConsistencyChecker
 from .core.policy import CircuitBreaker, ErrorClassifier, RetryPolicy, DEFAULT_CLASSIFIER
 from .core.sequence import QCCompare, RegenerateFrame, SequenceRepairPlanner
@@ -237,16 +239,14 @@ def _apply_qc_fix(
     """Apply a judge's (already clamped/validated) `FixProposal` to a graph.
     A `reseed` is the caller's job: it owns `seed`.
 
-    `patch_graph` (comfy_http.py, frozen) only understands seed/prompt_text/
-    filename_prefix -- it has no notion of steps/strength/named prompt slots.
-    Rather than extend a frozen file, the extra mutations are applied here,
-    directly on the deep copy `patch_graph` already returns (so the cached
-    original graph is never touched either way). `ComfyPort.submit` sets
-    filename_prefix from the job_key itself.
+    `patch_graph` only sets seed/prompt_text/filename_prefix. Steps, strength and
+    prompt slots are changed here, on the deep copy it returns, so the cached
+    original graph is never touched. `ComfyPort.submit` sets filename_prefix from
+    the job_key itself.
     """
     prompt_text = asset.inputs.get("prompt") if isinstance(asset.inputs, dict) else None
     sampler_id = next(
-        (i for i, n in graph.items() if isinstance(n, dict) and n.get("class_type") == _KSAMPLER_CLASS_TYPE), None
+        (i for i, n in used_nodes(graph).items() if n["class_type"] == _KSAMPLER_CLASS_TYPE), None
     )
     if prompt_text is not None and not positive_text_nodes(graph):
         log.warning("prompt.no_positive_text_node", asset_id=asset.id, workflow=asset.workflow)
