@@ -193,6 +193,32 @@ def test_database_from_before_failure_count_is_migrated_in_place(tmp_path, monke
     assert (rec.asset.id, rec.attempt, rec.failure_count) == ("x", 4, 0)
 
 
+@pytest.mark.parametrize("version", [0, 1])
+def test_database_killed_before_its_version_is_written_still_opens(tmp_path, monkeypatch, version):
+    """The tables were committed first, so the next open ran the same
+    migration again: "table assets already exists", for good."""
+    db_path = tmp_path / "s.db"
+    if version:
+        monkeypatch.setattr(sqlite_store, "_MIGRATIONS", sqlite_store._MIGRATIONS[:version])
+        run(SQLiteStore(db_path).close())
+        monkeypatch.undo()
+
+    writes = (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE)
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.set_authorizer(
+        lambda action, table, *_: sqlite3.SQLITE_DENY
+        if action in writes and table == "schema_version" else sqlite3.SQLITE_OK
+    )
+    with pytest.raises(sqlite3.DatabaseError):
+        sqlite_store._migrate(conn)
+    conn.close()  # the kill
+
+    store = SQLiteStore(db_path)
+    assert [r[0] for r in store._conn.execute("SELECT version FROM schema_version")] == [2]
+    run(store.load_batch([Asset(id="x", workflow="w.json")]))
+    assert run(store.claim_next()).failure_count == 0
+
+
 def test_no_two_assets_share_prompt_id(tmp_path):
     store = SQLiteStore(tmp_path / "s.db")
     run(store.load_batch([Asset(id="a", workflow="w.json"), Asset(id="b", workflow="w.json")]))

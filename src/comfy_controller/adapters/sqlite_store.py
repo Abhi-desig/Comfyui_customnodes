@@ -110,14 +110,9 @@ _MIGRATIONS: list[tuple[int, str]] = [
     ),
     (
         2,
-        # One transaction with its own version bump: a kill in between would
-        # otherwise rerun the ALTER on the next open and fail for good.
         """
-        BEGIN IMMEDIATE;
         ALTER TABLE assets ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE assets ADD COLUMN regenerations INTEGER NOT NULL DEFAULT 0;
-        UPDATE schema_version SET version=2;
-        COMMIT;
         """,
     ),
 ]
@@ -129,12 +124,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
     current = row[0] if row else 0
     for version, sql in _MIGRATIONS:
         if version > current:
-            conn.executescript(sql)
-            current = version
-    if row is None:
-        conn.execute("INSERT INTO schema_version (version) VALUES (?)", (current,))
-    elif current != row[0]:
-        conn.execute("UPDATE schema_version SET version=?", (current,))
+            # One transaction with its version row: a kill in between would
+            # otherwise rerun the migration on the next open and fail for good.
+            conn.executescript(
+                f"""BEGIN IMMEDIATE;
+                {sql}
+                DELETE FROM schema_version;
+                INSERT INTO schema_version (version) VALUES ({version});
+                COMMIT;"""
+            )
 
 
 class SQLiteStore:
