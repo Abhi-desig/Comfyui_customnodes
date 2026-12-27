@@ -196,7 +196,7 @@ log "log file: ${log_file}"
 "${cmd[@]}" >"${log_file}" 2>&1 &
 comfy_pid=$!
 
-# shellcheck disable=SC2329 # invoked indirectly via the traps just below
+# shellcheck disable=SC2317,SC2329 # invoked indirectly via the traps just below (SC2317: older shellcheck, as on CI)
 forward_signal() {
     sig="$1"
     if kill -0 "${comfy_pid}" 2>/dev/null; then
