@@ -1100,11 +1100,7 @@ class BatchRunner:
             fix = frame_verdicts[i].fix if i in frame_verdicts else FixProposal()
             patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
             if patched in tried[i]:
-                await self.store.transition(
-                    asset.id, AssetState.PARKED_APPROVAL, error=_judged_but_parked(f"frame {i} {_SAME_IMAGE_AGAIN}"),
-                    output_paths=all_frames(),
-                )
-                await self._mark_progress_and_check_milestones()
+                await park_frame(i, _SAME_IMAGE_AGAIN)
                 return False
             tried[i].append(patched)
             exec_failures = 0

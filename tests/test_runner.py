@@ -951,6 +951,7 @@ async def test_a_retry_that_cannot_change_the_image_is_not_paid_for(tmp_path, ki
         rec = read_all_records(store)[0]
         assert (rec.state, comfy._n, runner._done_count) == (AssetState.PARKED_APPROVAL, 1, 1)
         assert "no seed the controller can change" in rec.last_error.exception_message
+        assert rec.last_verdict.failed_checks == ["anatomy_correct"]
         await store.accept("a0")  # a person can still keep the image
         assert len(read_all_records(store)[0].output_paths) == 1
     finally:
