@@ -7,6 +7,7 @@ and inspect, never the real slack_sdk transport.
 from __future__ import annotations
 
 import json
+import re
 from io import BytesIO
 
 import pytest
@@ -14,7 +15,7 @@ from PIL import Image
 
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.slack_notifier import SlackNotifier
-from comfy_controller.cli import _build_notifier
+from comfy_controller.cli import _build_notifier, build_parser
 from comfy_controller.config import AppConfig
 from comfy_controller.models import (
     Asset,
@@ -167,6 +168,15 @@ def test_todo_lists_something_for_every_non_empty_bucket():
     assert "comfyctl accept" in waiting and "comfyctl regenerate" in waiting
     assert "never judged" in unjudged and "accept" not in unjudged
     assert "approve " not in waiting + unjudged
+
+
+def test_todo_commands_work_when_copied():
+    states = (AssetState.PARKED_APPROVAL, AssetState.JUDGE_UNAVAILABLE, AssetState.PERMANENT_ERROR, AssetState.SKIPPED_REVIEW)
+    report = build_morning_report(None, [make_record(s.value, state=s) for s in states])
+    commands = re.findall(r"`comfyctl ([^`]+)`", "\n".join(report.todo))
+    assert len(commands) == 6
+    for command in commands:
+        assert build_parser().parse_args(command.split()).asset_id == "ID"  # exits on a missing --config
 
 
 def test_todo_says_nothing_needed_on_a_clean_run():

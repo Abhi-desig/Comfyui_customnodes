@@ -134,28 +134,34 @@ def build_failure_rate_table(
     return rows
 
 
+# Both commands need --config; this is where README.md installs it. "ID", not
+# "<id>": Slack reads angle brackets as a link.
+_ACCEPT = "`comfyctl accept --config /etc/comfy-controller/controller.yaml ID`"
+_REGENERATE = "`comfyctl regenerate --config /etc/comfy-controller/controller.yaml ID`"
+
+
 def build_todo(report: MorningReport) -> list[str]:
     """Short actionable to-do list a human reviewer skims first."""
     todo: list[str] = []
     if report.awaiting_approval:
         todo.append(
-            f"Look at {len(report.awaiting_approval)} asset(s) awaiting approval: `comfyctl accept ID` keeps the "
-            "image, `comfyctl regenerate ID` makes it again."
+            f"Look at {len(report.awaiting_approval)} asset(s) awaiting approval: {_ACCEPT} keeps the "
+            f"image, {_REGENERATE} makes it again."
         )
     if report.judge_unavailable:
         todo.append(
             f"{len(report.judge_unavailable)} asset(s) were never judged (infra issue, not a quality failure): "
-            "fix the judge, then `comfyctl regenerate ID`."
+            f"fix the judge, then {_REGENERATE}."
         )
     if report.permanent_errors:
         todo.append(
             f"Investigate {len(report.permanent_errors)} permanent error(s) before the next batch, then "
-            "`comfyctl regenerate ID`."
+            f"{_REGENERATE}."
         )
     if report.skipped_for_review:
         todo.append(
-            f"Look at {len(report.skipped_for_review)} asset(s) that failed or crashed: `comfyctl regenerate ID`, "
-            "or `comfyctl accept ID` if there is an image and it is good after all."
+            f"Look at {len(report.skipped_for_review)} asset(s) that failed or crashed: {_REGENERATE}, "
+            f"or {_ACCEPT} if there is an image and it is good after all."
         )
     if not todo:
         todo.append("Nothing needs attention -- all assets completed cleanly.")
