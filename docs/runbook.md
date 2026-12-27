@@ -230,7 +230,10 @@ make (see `src/comfy_controller/reporting.py`'s comment on this):
   (`src/comfy_controller/ports.py::JudgeUnavailable`). The system
   deliberately never fails open into auto-approval here — an asset with no
   real verdict is parked as `JUDGE_UNAVAILABLE`, not silently treated as
-  passing.
+  passing. At the end of the run, before the morning report, the controller
+  judges these images again from the files on disk (up to three passes, about
+  2.5 minutes of waiting). What you find in the morning is what Claude still
+  couldn't judge then: fix the cause, then `comfyctl regenerate` those ids.
 
 ```bash
 sqlite3 -header -column "$DB" "SELECT id, error_type, verdict_summary FROM run_log WHERE state='judge_unavailable' ORDER BY log_id DESC LIMIT 20;"
