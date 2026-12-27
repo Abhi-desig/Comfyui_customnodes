@@ -631,6 +631,8 @@ class BatchRunner:
         seed = _first_seed(record)
         # The graphs that may not be sent again: this claim's, and for a requeued
         # rejection the one without any fix, which an earlier claim sent.
+        # shortcut: a graph an earlier claim sent WITH a fix is not known, so without a
+        # seed it can be paid for once more; keep graph hashes in the row if that shows up.
         tried: list[dict[str, Any]] = []
         if record.last_verdict is not None:
             tried.append(_apply_qc_fix(graph, FixProposal(), asset=asset, seed=seed))
