@@ -90,6 +90,10 @@ class StorePort(Protocol):
 
     async def record_submission(self, asset_id: str, prompt_id: str) -> None: ...
 
+    async def record_gpu_seconds(self, asset_id: str, prompt_id: str, seconds: float) -> None:
+        """A submitted job's measured execution time, for `comfyctl plan`."""
+        ...
+
     async def transition(
         self, asset_id: str, state: AssetState, *,
         error: ExecutionError | None = None,

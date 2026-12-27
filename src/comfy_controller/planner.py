@@ -105,7 +105,6 @@ def build_plan(
     assume_seconds: float | None = None,
     gpu_hourly_rate: float | None = None,
     deadline_hours: float | None = None,
-    history_concurrency: int = 1,  # ignored; cli.py still passes it, drop the two together
 ) -> Plan:
     if not assets:
         raise PlanError("no assets to plan for -- pass a non-empty manifest")
