@@ -1,16 +1,18 @@
 # comfy-controller
 
-A resilient overnight batch controller for ComfyUI: pushes ~500 distinct
-assets through ComfyUI unattended, on a rented GPU pod, and is designed
-around the fact that both the generation engine and the rented hardware can
-fail silently.
+An overnight batch controller for ComfyUI. It makes a whole list of images
+unattended on a rented GPU, has Claude check each one, and is designed around
+the fact that both ComfyUI and the rented machine can fail silently.
+
+It has **not yet been run on a real GPU box**: see
+[what has never been run for real](#what-has-never-been-run-for-real).
 
 ## The problem
 
 Two failure modes drive almost everything in this repo, and both share the
 same dangerous property: **neither raises an error anywhere.**
 
-1. **[ComfyUI issue #16312](https://github.com/comfyanonymous/ComfyUI/issues/16312)**
+1. **[ComfyUI issue #16312](https://github.com/Comfy-Org/ComfyUI/issues/16312)**
    — a framework-level exception can kill ComfyUI's background
    `prompt_worker` thread while the HTTP server keeps answering 200 and
    `POST /prompt` keeps accepting jobs into a queue that will never drain
@@ -24,12 +26,10 @@ same dangerous property: **neither raises an error anywhere.**
    job to know what "correct" means for your brief. Nothing catches this
    except an actual quality check.
 
-On top of both of those: this runs on **rented GPU capacity** (RunPod
-Secure Cloud / Lambda on-demand), where an idle instance keeps billing —
-none of RunPod, Vast, or Lambda auto-stops an idle *Pod* (RunPod's
-idle-timeout auto-stop is a Serverless-only feature, it does not apply
-here) — and pod-local disk is gone the instant a pod is preempted or
-stopped.
+On top of both of those: this is meant for **rented GPUs** (RunPod Secure
+Cloud or Lambda on-demand), where an idle instance keeps billing (RunPod's
+idle auto-stop is for Serverless only) and the local disk is gone the moment
+the instance is.
 
 ## Architecture
 
@@ -46,8 +46,8 @@ stopped.
 │  ops/launch_comfyui │◄───────────────┤   HealthSupervisor          │
 │  .sh                │                │   (src/.../supervisor.py)   │
 │  - pins commit      │   restarts on  │   - WS progress/executing   │
-│  - links guard node │   ZOMBIE/DEAD  │   - GPU/CPU idle check      │
-│  - verifies patch   │   verdicts,    │   - front=True canary       │
+│  - links guard node │   ZOMBIE/DEAD  │   - GPU idle check (canary  │
+│  - verifies patch   │   verdicts,    │     prompt if in doubt)     │
 │    took, from log   │   with         │   - hysteresis + backoff +  │
 │  - --cache-none     │   hysteresis   │     intensity ceiling       │
 │  - --disable-       │                └───────────────┬─────────────┘
@@ -55,9 +55,9 @@ stopped.
 └─────────┬───────────┘                                ▼
           │ runs                        ┌─────────────────────────────┐
           ▼                             │   SQLite store (source of    │
-┌────────────────────┐   custom_nodes/  │   truth: assets, run_log)    │
-│      ComfyUI        │◄────────────────┤   claim_next / transition /  │
-│  (+ comfyui_guard_  │   symlink        │   needing_reconciliation     │
+┌────────────────────┐                  │   truth: assets, run_log)    │
+│      ComfyUI        │                 │   claim_next / transition /  │
+│  (+ comfyui_guard_  │                  │   needing_reconciliation     │
 │   node/ patches      │                 └───────────────┬─────────────┘
 │   PromptExecutor)    │                                 │ terminal states
 └─────────┬────────────┘                                 ▼
@@ -88,11 +88,29 @@ stopped.
 
 ## Quickstart
 
-```bash
-# 1. Install
-python -m venv .venv && .venv/bin/pip install -e ".[dev]"
+These steps are for a Linux VM with systemd. The units and scripts expect the
+repo at `/opt/comfy-controller` and a service user called `comfy`.
 
-# 2. Configure. Two root-only env files: the provider key lives ONLY in
+```bash
+# 1. Install the controller.
+sudo useradd --system --create-home comfy
+sudo git clone <this repo> /opt/comfy-controller
+cd /opt/comfy-controller
+sudo python3 -m venv .venv                      # Python 3.11 or newer
+sudo .venv/bin/pip install -e .
+sudo ln -s /opt/comfy-controller/.venv/bin/comfyctl /usr/local/bin/comfyctl
+sudo chown comfy: /opt/comfy-controller         # the database lives here
+sudo install -d -o comfy -g comfy output workflows /opt/ComfyUI /var/log/comfy-controller
+
+# 2. Install ComfyUI at the commit you pin, with its Python packages. The launch
+#    script checks the code out, but installs no packages, models or custom nodes.
+sudo -u comfy git clone https://github.com/Comfy-Org/ComfyUI.git /opt/ComfyUI
+sudo -u comfy git -C /opt/ComfyUI checkout --detach <commit>
+sudo -u comfy python3 -m venv /opt/ComfyUI/.venv
+sudo -u comfy /opt/ComfyUI/.venv/bin/pip install -r /opt/ComfyUI/requirements.txt
+#    Then copy in your models, custom nodes, and workflows (API format, to workflows/).
+
+# 3. Configure. Two root-only env files: the provider key lives ONLY in
 #    deadman.env; everything else (and every path, under one name) in comfy.env.
 sudo mkdir -p /etc/comfy-controller
 sudo install -m 0600 -o root -g root ops/env/comfy.env.example /etc/comfy-controller/comfy.env
@@ -100,29 +118,76 @@ sudo install -m 0600 -o root -g root ops/env/deadman.env.example /etc/comfy-cont
 sudo cp config/controller.example.yaml /etc/comfy-controller/controller.yaml
 sudo cp your-manifest.yaml /etc/comfy-controller/manifest.yaml
 sudoedit /etc/comfy-controller/comfy.env /etc/comfy-controller/deadman.env /etc/comfy-controller/controller.yaml
+#    At least: ANTHROPIC_API_KEY, COMFYUI_COMMIT, SYNC_DEST (comfy.env) and
+#    DEADMAN_PROVIDER with its key and instance id (deadman.env). The sync tool
+#    (rclone or aws) must be installed and set up for the user comfy.
+sudo cp deploy/*.service deploy/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
 
-# 3. Check the box before you trust it with a night. The controller starts
-#    ComfyUI itself during a run, so for preflight start it by hand, then stop it.
-sudo -u comfy bash -c 'set -a; . /etc/comfy-controller/comfy.env; exec ops/launch_comfyui.sh' &
-until curl -sf http://127.0.0.1:8188/system_stats >/dev/null; do sleep 2; done   # clone + guard check: up to minutes
-comfyctl preflight --config /etc/comfy-controller/controller.yaml --manifest /etc/comfy-controller/manifest.yaml
-kill %1
+# 4. Check the box before you trust it with a night. The controller starts
+#    ComfyUI itself during a run, so for this check start it by hand.
+as_comfy() { sudo bash -c 'set -a; . /etc/comfy-controller/comfy.env; set +a; exec runuser -u comfy -- "$@"' _ "$@"; }
+as_comfy ops/launch_comfyui.sh                  # terminal 1; wait for "guard node confirmed"
+as_comfy comfyctl preflight --config /etc/comfy-controller/controller.yaml \
+    --manifest /etc/comfy-controller/manifest.yaml     # terminal 2 (define as_comfy there too)
+#    Preflight makes one real image and one paid judge call; --quick skips both.
+#    Exit code 0: safe, 2: warnings only, 1: not safe. Then stop ComfyUI with
+#    Ctrl-C: the controller refuses to start while another one is running.
 
-# 4. Arm the 11 h ceiling. It counts from BOOT: on a box that has already
+# 5. Arm the 11 h ceiling. It counts from BOOT: on a box that has already
 #    been up longer than 11 h it fires at once -- start from a fresh box.
 sudo systemctl enable --now comfy-deadman-ceiling.timer
 
-# 5. Start outputs streaming off-box, then the controller (it starts ComfyUI
-#    itself, and starting it also arms the heartbeat check, so a slow install
-#    before this step can't trip the switch)
+# 6. Start outputs streaming off-box, then the controller. It starts ComfyUI
+#    itself. Starting it also arms the heartbeat check, so a slow install
+#    before this step can't trip the switch.
 sudo systemctl enable --now comfy-outputs-sync.service comfy-controller.service
-ops/deadman.sh status   # both layers armed? -- see docs/runbook.md §6
+sudo ops/deadman.sh status   # both layers armed? -- see docs/runbook.md section 6
 journalctl -u comfy-controller.service -f
 ```
 
+**When the run ends or gives up, the box is terminated**, after a last copy of the images,
+the database and the logs to `SYNC_DEST`. Read the results from there:
+docs/runbook.md section 2.
+
 On a RunPod pod (no systemd), set the template's start command to
-`bash /opt/comfy-controller/ops/pod_entrypoint.sh` instead of steps 4–5: it
-arms both layers itself and runs the controller.
+`bash /opt/comfy-controller/ops/pod_entrypoint.sh` instead of steps 5 and 6: it
+arms both layers, starts the output sync and runs the controller. The image or
+volume must already hold steps 1 to 3, without the systemd units and without the
+user `comfy` (everything on a pod runs as root).
+
+## The manifest
+
+A YAML file (or a CSV with the same columns, `inputs` as JSON), one row per image:
+
+```yaml
+assets:
+  - id: library-001              # unique
+    workflow: portrait.json      # API-format export, inside workflow_dir
+    seed: 42                     # optional
+    inputs:
+      prompt: "student reading in a sunlit library, 35mm, soft light"
+      brief: "A student reading at a desk in a bright university library. Calm mood."
+```
+
+For a set of frames, add `kind: sequence` and `frame_count`.
+
+- **`inputs.brief` is what the judge compares the image with.** Write it in plain
+  English; the first 2000 characters are used. Without one the judge uses
+  `inputs.prompt`. With neither, every check about the brief fails and the image
+  waits for a person: `comfyctl preflight --manifest ...` warns about those rows
+  (`manifest_brief`).
+- **`seed` and `inputs.prompt` only reach standard nodes.** The seed goes into the
+  first `KSampler` node. The prompt goes into the `CLIPTextEncode` node that feeds
+  that sampler's `positive` input.
+
+| Workflow | What happens |
+|---|---|
+| Samples with something else (`KSamplerAdvanced`, `SamplerCustomAdvanced`, ...) | No new seed, and no error: a retry or `regenerate` sends the same seed again, so expect the same image. |
+| Has more than one `KSampler` | Only the first one gets the seed. |
+| `KSampler`, but no `CLIPTextEncode` behind `positive` | The prompt in the workflow file is used. The log says `prompt.no_positive_text_node`. |
+| No `KSampler`, but `CLIPTextEncode` nodes | The prompt goes into the first one in the file, which may be the negative prompt. Leave `inputs.prompt` out and use `inputs.brief`. |
+| Neither node | The workflow is sent as it is, so every row makes the same image. |
 
 ## Will it finish? `comfyctl plan`
 
@@ -130,7 +195,7 @@ Before committing a night of rented GPU time to a manifest, ask the one
 question that matters:
 
 ```bash
-comfyctl plan --config /etc/comfy-controller/controller.yaml manifest.yaml \
+comfyctl plan --config /etc/comfy-controller/controller.yaml /etc/comfy-controller/manifest.yaml \
     --deadline 07:00 --gpu-hourly-rate 2.50
 ```
 
@@ -152,11 +217,12 @@ refuses to guess one -- pass `--assume-seconds` explicitly. The same goes for a
 database whose runs all predate GPU-time recording, until one new run. Each workflow line
 shows the sample size behind it, and thin history (under 5 jobs) gets a
 warning. `--json` gives the same numbers for
-scripting, and the process exits non-zero exactly when the verdict is "will
-not finish", so it can gate an automated overnight start:
+scripting. The exit code is 1 when the verdict is "will not finish" or the plan
+could not be made, otherwise 0 (also for "tight"), so it can gate an automated
+overnight start:
 
 ```bash
-comfyctl plan --config ... manifest.yaml --deadline 07:00 --gpu-hourly-rate 2.50 \
+comfyctl plan --config ... /etc/comfy-controller/manifest.yaml --deadline 07:00 --gpu-hourly-rate 2.50 \
     && sudo systemctl start comfy-controller.service
 ```
 
@@ -164,14 +230,17 @@ comfyctl plan --config ... manifest.yaml --deadline 07:00 --gpu-hourly-rate 2.50
 
 A broken run at 2am or 8am: go straight to **[docs/runbook.md](docs/runbook.md)**
 — it has exact commands for telling a zombie from a slow render, reading
-the SQLite state, resuming, approving parked assets, and verifying the
-dead-man's switch.
+the results, resuming, accepting an image or having it made again, and
+verifying the dead-man's switch.
 
 ## Config / env vars
 
-Every environment variable the `ops/*.sh` scripts and `deploy/*.service`
-units read is documented in two templates: **[ops/env/comfy.env.example](ops/env/comfy.env.example)**
-and **[ops/env/deadman.env.example](ops/env/deadman.env.example)** (the provider key only).
+The settings to fill in are in three templates: **[ops/env/comfy.env.example](ops/env/comfy.env.example)**
+(paths, ComfyUI, sync, API keys), **[ops/env/deadman.env.example](ops/env/deadman.env.example)**
+(the dead-man's switch and the provider key) and
+**[config/controller.example.yaml](config/controller.example.yaml)**. A path that is in both
+`comfy.env` and `controller.yaml` must be the same in both: the service uses the one
+in `comfy.env`, but a `comfyctl` you run by hand only sees `controller.yaml`.
 Highlights:
 
 | Variable | Purpose |
@@ -182,33 +251,43 @@ Highlights:
 | `COMFYUI_HOST` / `COMFYUI_ALLOW_NONLOOPBACK_HOST` | ComfyUI's bind address (default `127.0.0.1` — it has no auth of its own) and the loud, explicit opt-in required to bind wider. |
 | `DEADMAN_HARD_CEILING_MIN` | Layer 1: terminate this long after boot (default 660min / 11h; keep equal to the ceiling timer's `OnBootSec`). |
 | `DEADMAN_HEARTBEAT_STALE_MIN` | Layer 2's staleness threshold (default 20min). |
-| `DEADMAN_PROVIDER` | `runpod` \| `lambda` \| `none` — which cloud API layer 2 calls to terminate the instance. |
+| `DEADMAN_PROVIDER` | `runpod` \| `lambda` \| `none` — which cloud API every layer calls to terminate the instance. `none` only shuts the OS down, which may not stop the bill. |
 | `SYNC_BACKEND` / `SYNC_DEST` | `rclone` or `s3`, and the remote destination outputs stream to. |
-| `SYNC_LOCK_FILE` | Off-box sync's lock file — under the service user's own state dir, not `/tmp`. |
+| `SYNC_LOCK_FILE` | Off-box sync's lock file, not in `/tmp`. |
 
 The rubric the judge checks against lives in `config/rubric.yaml`, not in
 this doc — it's the single source of truth for what "quality failure" means
 for this batch.
 
+## What has never been run for real
+
+Everything here has been tested only on developer machines and in CI, against a
+fake ComfyUI, a fake Claude, a fake Slack, and stubbed `curl` and `shutdown`
+(`python demo/run_demo.py` shows the same thing without a GPU). Not yet run even once:
+
+- **Real ComfyUI**: `ops/launch_comfyui.sh`, the guard node inside a running
+  ComfyUI, the canary prompt, and any real workflow or model.
+- **A real GPU box**: the systemd units (CI only checks their syntax), a whole
+  night, and the time and cost numbers from `comfyctl plan`.
+- **A RunPod pod**: `ops/pod_entrypoint.sh`, and a pod deleting itself. A Lambda
+  instance terminating itself is just as untested.
+- **Real Claude**: no real image has been judged, so nobody knows yet how often it
+  is right. Do [docs/calibration.md](docs/calibration.md) first.
+- **Real Slack**: alerts, the morning report and the contact sheet.
+- **Real off-box sync** to a bucket with rclone or aws.
+
+Try each one on a small, supervised batch before you leave it alone for a night,
+and check the provider's console the first morning (docs/runbook.md section 7).
+
 ## Known limitations
 
-Being honest about these matters more than sounding finished:
-
-- **Neither upstream bug this repo works around has a merged fix.**
-  [#16312](https://github.com/comfyanonymous/ComfyUI/issues/16312) (the
-  zombie `prompt_worker`) and the DynamicVRAM OOM regression (~Feb 2026)
-  are both open as of this writing. `comfyui_guard_node/` and
-  `--disable-dynamic-vram` are mitigations, not fixes, and the ComfyUI
-  commit is pinned (`COMFYUI_COMMIT`) specifically so moving forward is a
-  deliberate, re-validated decision rather than an accidental one. Re-check
-  both issues before ever bumping the pin.
-- **The systemd units and the RunPod start script are tested in pieces, not
-  on a real box yet.** The scripts run for real in `tests/` with `curl` and
-  `shutdown` stubbed, and CI lints the units with `systemd-analyze verify`,
-  but nobody has yet watched a real VM tear itself down or a throwaway RunPod
-  pod delete itself with its injected key. Do that once before trusting a
-  night to it, and check the provider console the first morning
-  (docs/runbook.md sect 7).
-- **Slack alerts from the dead-man's switch need `SLACK_WEBHOOK_URL`.**
-  Without it the switch only logs to `/var/log/comfy-controller/deadman.log`
-  and the journal; check `ops/deadman.sh status` before walking away.
+- **The upstream ComfyUI problems are not fixed.**
+  [#16312](https://github.com/Comfy-Org/ComfyUI/issues/16312) (the zombie
+  `prompt_worker`) and DynamicVRAM out-of-memory errors (for example
+  [#15255](https://github.com/Comfy-Org/ComfyUI/issues/15255)) were both open in
+  December 2026. `comfyui_guard_node/` and `--disable-dynamic-vram` work around
+  them, and `COMFYUI_COMMIT` pins the version. Check both before you move the pin.
+- **Slack needs settings in two places.** The controller posts with `notifier: slack`
+  plus either `SLACK_WEBHOOK_URL`, or `SLACK_BOT_TOKEN` and `slack_channel` (needed
+  for the contact sheet). The dead-man's switch only uses `SLACK_WEBHOOK_URL`;
+  without it, it logs to `/var/log/comfy-controller/deadman.log` and the journal.
