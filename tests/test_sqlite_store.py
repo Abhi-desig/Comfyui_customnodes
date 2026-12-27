@@ -314,6 +314,19 @@ def test_an_edited_manifest_updates_waiting_rows_and_reports_the_others(tmp_path
         assert run(store.claim_next()).asset == new  # not the prompt it was first loaded with
 
 
+@pytest.mark.parametrize(("seed", "regenerations"), [(7, 1), (42, 0)])
+def test_a_manifest_edit_after_regenerate_uses_the_manifests_own_seed(tmp_path, seed, regenerations):
+    store = SQLiteStore(tmp_path / "s.db")
+    run(store.load_batch([Asset(id="x", workflow="w.json", seed=7)]))
+    run(store.transition("x", AssetState.PARKED_APPROVAL))
+    run(store.requeue_for_regeneration("x"))
+
+    run(store.load_batch([Asset(id="x", workflow="w.json", seed=seed)]))
+
+    record = run(store.claim_next())
+    assert (record.asset.seed, record.regenerations) == (seed, regenerations)
+
+
 def test_undoing_a_manifest_edit_drops_it(tmp_path):
     store = SQLiteStore(tmp_path / "s.db")
     _row_in(store, "saved")

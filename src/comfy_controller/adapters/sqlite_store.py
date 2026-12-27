@@ -236,13 +236,15 @@ class SQLiteStore:
                         mode="json"
                     ) == asset.model_dump(mode="json")
                     if row is None or row["state"] in ("pending", "retry_wait"):
-                        # An edit drops the last verdict: it was about the old inputs' image.
+                        # An edit drops the last verdict, which was about the old inputs' image,
+                        # and any regenerate's seed change, so the manifest's own seed is used.
                         self._conn.execute(
                             """INSERT INTO assets (id, asset_json, state)
                                VALUES (?, ?, 'pending')
                                ON CONFLICT(id) DO UPDATE SET asset_json=excluded.asset_json,
-                                   last_verdict_json=CASE WHEN ? THEN last_verdict_json END""",
-                            (asset.id, asset.model_dump_json(), same),
+                                   last_verdict_json=CASE WHEN ? THEN last_verdict_json END,
+                                   regenerations=CASE WHEN ? THEN regenerations ELSE 0 END""",
+                            (asset.id, asset.model_dump_json(), same, same),
                         )
                     elif same:
                         self._conn.execute(
