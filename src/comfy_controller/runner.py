@@ -735,11 +735,12 @@ class BatchRunner:
         cls = self.classifier.classify(error)
         self.breaker.record_failure(partition, cls)
 
-        decision = self.retry_policy.next_action(cls, attempt=max(record.attempt - 1, 0), kind=asset.kind)
+        decision = self.retry_policy.next_action(cls, attempt=record.failure_count, kind=asset.kind)
         if decision.should_retry:
             await self.store.transition(
                 asset.id, AssetState.RETRY_WAIT, error=error, retry_after_s=decision.delay_s,
                 verdict=record.last_verdict,  # so the retry carries on from its fix
+                count_failure=True,
             )
             await self._safe_notify(
                 self.notifier.alert, f"{asset.workflow}: {cls.value} failure (retrying)", f"{asset.id}: {error.exception_message}"
@@ -1216,9 +1217,11 @@ class BatchRunner:
         else:
             error = found.error or ExecutionError(prompt_id=found.prompt_id, exception_message="unknown failure")
             cls = self.classifier.classify(error)
-            decision = self.retry_policy.next_action(cls, attempt=max(rec.attempt - 1, 0), kind=asset.kind)
+            decision = self.retry_policy.next_action(cls, attempt=rec.failure_count, kind=asset.kind)
             if decision.should_retry:
-                await self.store.transition(asset.id, AssetState.RETRY_WAIT, error=error, retry_after_s=decision.delay_s)
+                await self.store.transition(
+                    asset.id, AssetState.RETRY_WAIT, error=error, retry_after_s=decision.delay_s, count_failure=True
+                )
             else:
                 assert decision.terminal_state is not None
                 await self.store.transition(asset.id, decision.terminal_state, error=error)

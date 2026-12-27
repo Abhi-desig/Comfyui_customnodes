@@ -99,6 +99,17 @@ _MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX idx_run_log_asset ON run_log(asset_id);
         """,
     ),
+    (
+        2,
+        # One transaction with its own version bump: a kill in between would
+        # otherwise rerun the ALTER on the next open and fail for good.
+        """
+        BEGIN IMMEDIATE;
+        ALTER TABLE assets ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0;
+        UPDATE schema_version SET version=2;
+        COMMIT;
+        """,
+    ),
 ]
 
 
@@ -159,6 +170,7 @@ class SQLiteStore:
             asset=Asset.model_validate_json(row["asset_json"]),
             state=AssetState(row["state"]),
             attempt=row["attempt"],
+            failure_count=row["failure_count"],
             job_key=row["job_key"],
             comfy_prompt_id=row["comfy_prompt_id"],
             output_paths=json.loads(row["output_paths_json"]),
@@ -260,8 +272,11 @@ class SQLiteStore:
                 # The WHERE clause here -- not the BEGIN IMMEDIATE lock -- is
                 # what req #2 actually requires: even a second connection
                 # racing us with the identical statement must affect 0 rows.
+                # 'pending' is always a fresh start (new, or approved for another
+                # go), so earlier failures don't count against it.
                 cur = self._conn.execute(
-                    """UPDATE assets SET state='claimed', attempt=attempt+1, job_key=?
+                    """UPDATE assets SET state='claimed', attempt=attempt+1, job_key=?,
+                              failure_count=CASE state WHEN 'pending' THEN 0 ELSE failure_count END
                        WHERE id=? AND state IN ('pending', 'retry_wait')
                          AND (retry_after IS NULL OR retry_after <= ?)""",
                     (job_key, asset_id, now),
@@ -362,9 +377,12 @@ class SQLiteStore:
         verdict: QCVerdict | None = None,
         output_paths: list[str] | None = None,
         retry_after_s: float | None = None,
+        count_failure: bool = False,
     ) -> None:
+        """`count_failure` uses up one of the asset's retries. Leave it off when
+        the asset isn't at fault: a halt, a crash, an unreachable server."""
         await asyncio.to_thread(
-            self._transition_sync, asset_id, state, error, verdict, output_paths, retry_after_s
+            self._transition_sync, asset_id, state, error, verdict, output_paths, retry_after_s, count_failure
         )
 
     def _transition_sync(
@@ -375,6 +393,7 @@ class SQLiteStore:
         verdict: QCVerdict | None,
         output_paths: list[str] | None,
         retry_after_s: float | None,
+        count_failure: bool,
     ) -> None:
         now = time.time()
         with self._lock:
@@ -404,9 +423,11 @@ class SQLiteStore:
                 self._conn.execute(
                     """UPDATE assets
                        SET state=?, last_error_json=?, last_verdict_json=?,
-                           output_paths_json=?, retry_after=?, crash_count=?, reconciling=0
+                           output_paths_json=?, retry_after=?, crash_count=?, reconciling=0,
+                           failure_count=failure_count+?
                        WHERE id=?""",
-                    (state.value, error_json, verdict_json, paths_json, retry_after, crash_count, asset_id),
+                    (state.value, error_json, verdict_json, paths_json, retry_after, crash_count,
+                     int(count_failure), asset_id),
                 )
 
                 verdict_summary = None

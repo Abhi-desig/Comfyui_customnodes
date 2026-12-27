@@ -25,6 +25,7 @@ from hypothesis import strategies as st
 
 import pytest
 
+from comfy_controller.adapters import sqlite_store
 from comfy_controller.adapters.sqlite_store import SQLiteStore, SubmissionNotRecorded
 from comfy_controller.models import Asset, AssetState, ExecutionError, QCVerdict, CheckResult
 
@@ -151,6 +152,44 @@ def test_needing_reconciliation_and_crash_count(tmp_path):
     final = store2._conn.execute("SELECT crash_count, state FROM assets WHERE id='x'").fetchone()
     assert final["crash_count"] == 1
     assert final["state"] == "saved"
+
+
+def test_failure_count_rises_only_for_real_failures(tmp_path):
+    """M16: every claim used up a retry, so halts and crash requeues did too."""
+    store = SQLiteStore(tmp_path / "s.db")
+    run(store.load_batch([Asset(id="x", workflow="w.json")]))
+    for count_failure, expected in [(False, 0), (True, 1), (False, 1), (True, 2)]:
+        run(store.claim_next())
+        run(store.transition("x", AssetState.RETRY_WAIT, retry_after_s=0, count_failure=count_failure))
+        rec = run(store.claim_next())
+        assert rec.failure_count == expected
+        run(store.transition("x", AssetState.RETRY_WAIT, retry_after_s=0))
+    assert rec.attempt == 8  # still one per claim
+
+    # `comfyctl approve` starts the asset over with a full set of retries.
+    run(store.transition("x", AssetState.PARKED_APPROVAL))
+    run(store.requeue_for_regeneration("x"))
+    assert run(store.claim_next()).failure_count == 0
+
+
+def test_database_from_before_failure_count_is_migrated_in_place(tmp_path, monkeypatch):
+    db_path = tmp_path / "s.db"
+    monkeypatch.setattr(sqlite_store, "_MIGRATIONS", sqlite_store._MIGRATIONS[:1])
+    old = SQLiteStore(db_path)
+    old._conn.execute(
+        "INSERT INTO assets (id, asset_json, state, attempt) VALUES ('x', ?, 'retry_wait', 3)",
+        (Asset(id="x", workflow="w.json").model_dump_json(),),
+    )
+    run(old.close())
+    monkeypatch.undo()
+
+    for _ in range(2):  # the second open must not migrate again
+        store = SQLiteStore(db_path)
+        assert store._conn.execute("SELECT version FROM schema_version").fetchall()[0][0] == 2
+        run(store.close())
+    store = SQLiteStore(db_path)
+    rec = run(store.claim_next())
+    assert (rec.asset.id, rec.attempt, rec.failure_count) == ("x", 4, 0)
 
 
 def test_no_two_assets_share_prompt_id(tmp_path):

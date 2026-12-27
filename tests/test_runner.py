@@ -668,6 +668,24 @@ async def test_stop_during_a_breaker_wait_hands_the_claim_back_and_still_reports
         await store.close()
 
 
+async def test_halts_and_crashes_do_not_use_up_retries(tmp_path):
+    """M16: after two interrupted claims, an asset's first unknown error went
+    straight to SKIPPED_REVIEW instead of getting its one retry."""
+    runner, store = _make_runner(_ScriptedComfy(lambda *_: None), FakeJudge(), tmp_path / "s.db")
+    try:
+        await store.load_batch([Asset(id="a0", workflow=_workflow_json(tmp_path))])
+        await runner._yield_claim_for_halt(await store.claim_next(), "stop requested", where="test")
+        await store.claim_next()  # killed here
+        await runner._reconcile_startup()
+
+        failed = JobOutcome(prompt_id="p", succeeded=False, error=ExecutionError(prompt_id="p", exception_type="Odd"))
+        await runner._handle_execution_failure(await store.claim_next(), failed, "wf")
+        rec = read_all_records(store)[0]
+        assert (rec.state, rec.attempt, rec.failure_count) == (AssetState.RETRY_WAIT, 3, 1)
+    finally:
+        await store.close()
+
+
 # ------------------------------------------------------- which prompt is patched
 
 

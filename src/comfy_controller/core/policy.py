@@ -175,12 +175,13 @@ def _terminal_state(kind: AssetKind, *, permanent: bool) -> AssetState:
 class RetryPolicy:
     """Pure function of (error_class, attempt, kind) -> RetryDecision.
 
-    Holds no state itself — the controller persists `attempt` in SQLite so a
-    `kill -9` mid-batch loses nothing; replaying the same `attempt` through
-    this policy after a restart yields the same decision.
+    Holds no state itself — the controller persists the count in SQLite
+    (`failure_count`) so a `kill -9` mid-batch loses nothing; replaying the
+    same count through this policy after a restart yields the same decision.
 
-    `attempt` is the number of attempts already made (0 == this is the first
-    failure, no retry consumed yet).
+    `attempt` is the number of real failures before this one (0 == this is the
+    first failure, no retry consumed yet). Claims that ended in a halt or a
+    crash are not failures.
     """
 
     def __init__(self, rng: random.Random | None = None) -> None:
