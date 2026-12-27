@@ -86,43 +86,71 @@ _SEED_INPUTS = {
 }
 
 
-def seed_inputs(graph: dict[str, Any]) -> list[tuple[str, str]]:
-    """(node id, input name) of every seed that changes the image: each core
-    node that adds noise. `add_noise` off (a refiner finishing another
-    sampler's image) leaves the seed nothing to do, so those don't count.
-
-    Setting them, `patch_graph` writes the number into the node itself, also
-    over a link to another node. All of them change, so it doesn't matter which
-    sampler comes first or makes the saved image. The first in the file gets
-    exactly the asked seed; inputs that were equal (or linked to the same node)
-    stay equal, and different ones stay different, because the same noise twice
-    can spoil a second pass.
-
-    shortcut: custom samplers are not known here; add them to `_SEED_INPUTS`
-    once a real workflow needs one."""
-    return [
-        (node_id, _SEED_INPUTS[node["class_type"]])
-        for node_id, node in graph.items()
-        if isinstance(node, dict) and node.get("class_type") in _SEED_INPUTS
-        and (node.get("inputs") or {}).get("add_noise") not in ("disable", False)
-    ]
-
-
 # The input that leads each core sampler to its positive conditioning.
 _SAMPLERS = {
     "KSampler": "positive", "KSamplerAdvanced": "positive", "SamplerCustom": "positive",
     "SamplerCustomAdvanced": "guider",
-}
-# Core text encoders (nodes.py, comfy_extras/nodes_{clip_sdxl,flux,sd3}.py) and their text inputs.
-_TEXT_INPUTS = {
-    "CLIPTextEncode": ("text",), "CLIPTextEncodeSDXL": ("text_g", "text_l"), "CLIPTextEncodeSDXLRefiner": ("text",),
-    "CLIPTextEncodeFlux": ("clip_l", "t5xxl"), "CLIPTextEncodeSD3": ("clip_l", "clip_g", "t5xxl"),
 }
 
 
 def _links(node: dict[str, Any]) -> dict[str, str]:
     """Input name -> id of the node it is linked to."""
     return {name: str(v[0]) for name, v in (node.get("inputs") or {}).items() if isinstance(v, list) and v}
+
+
+def _all_sources(node: dict[str, Any]) -> list[str]:
+    return list(_links(node).values())
+
+
+def _upstream(
+    graph: dict[str, Any], start: Iterable[str | None], sources: Callable[[dict[str, Any]], list[str]] = _all_sources
+) -> list[str]:
+    queue, seen = list(start), []
+    for node_id in queue:  # grows while we walk
+        node = graph.get(node_id)
+        if node_id not in seen and isinstance(node, dict) and node.get("class_type"):
+            seen.append(node_id)
+            queue += sources(node)
+    return seen
+
+
+def _used_nodes(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The nodes that lead to a saved image, in file order: a leftover sampler
+    never runs. Only ComfyUI knows which custom nodes are outputs, so: every
+    class named "...Save...", or without one, whatever nothing else uses."""
+    nodes = {i: n for i, n in graph.items() if isinstance(n, dict) and n.get("class_type")}
+    linked = {i for n in nodes.values() for i in _all_sources(n)}
+    outputs = [i for i, n in nodes.items() if "save" in n["class_type"].lower()] or [
+        i for i, n in nodes.items() if i not in linked and n["class_type"] not in {**_SEED_INPUTS, **_SAMPLERS}
+    ]
+    used = set(_upstream(graph, outputs))
+    return {i: n for i, n in nodes.items() if i in used}
+
+
+def seed_inputs(graph: dict[str, Any]) -> list[tuple[str, str]]:
+    """(node id, input name) of every seed that changes the image: each core
+    node with one that leads to a saved image. `add_noise` off (a refiner)
+    counts too, because ancestral and SDE samplers draw from the seed anyway.
+
+    Setting them, `patch_graph` writes the number into the node itself, also
+    over a link to another node. All of them change, so it doesn't matter which
+    sampler makes the saved image. The first in the file that adds noise gets
+    exactly the asked seed; inputs that were equal (or linked to the same node)
+    stay equal, and different ones stay different, because the same noise twice
+    can spoil a second pass.
+
+    shortcut: custom samplers are not known here; add them to `_SEED_INPUTS`
+    once a real workflow needs one."""
+    seeded = [(i, n) for i, n in _used_nodes(graph).items() if n["class_type"] in _SEED_INPUTS]
+    seeded.sort(key=lambda item: (item[1].get("inputs") or {}).get("add_noise") in ("disable", False))
+    return [(i, _SEED_INPUTS[n["class_type"]]) for i, n in seeded]
+
+
+# Core text encoders (nodes.py, comfy_extras/nodes_{clip_sdxl,flux,sd3}.py) and their text inputs.
+_TEXT_INPUTS = {
+    "CLIPTextEncode": ("text",), "CLIPTextEncodeSDXL": ("text_g", "text_l"), "CLIPTextEncodeSDXLRefiner": ("text",),
+    "CLIPTextEncodeFlux": ("clip_l", "t5xxl"), "CLIPTextEncodeSD3": ("clip_l", "clip_g", "t5xxl"),
+}
 
 
 def _conditioning_sources(node: dict[str, Any]) -> list[str]:
@@ -136,18 +164,6 @@ def _conditioning_sources(node: dict[str, Any]) -> list[str]:
     return named or [i for name, i in links.items() if name != "negative"]
 
 
-def _upstream(
-    graph: dict[str, Any], start: str | None, sources: Callable[[dict[str, Any]], Iterable[str]]
-) -> list[str]:
-    queue, seen = [start], []
-    for node_id in queue:  # grows while we walk
-        node = graph.get(node_id)
-        if node_id not in seen and isinstance(node, dict) and node.get("class_type"):
-            seen.append(node_id)
-            queue += sources(node)
-    return seen
-
-
 def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
     """The text encoders holding the workflow's positive prompt, or [] when
     that isn't certain: then nothing may be overwritten, since the wrong node
@@ -158,20 +174,20 @@ def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
     holding the same text, such as an SDXL refiner's. A later pass with its own
     text keeps it. Two different texts, combined or in parallel, are not certain.
     """
-    samplers = {i: n for i, n in graph.items() if isinstance(n, dict) and n.get("class_type") in _SAMPLERS}
+    samplers = {i: n for i, n in _used_nodes(graph).items() if n["class_type"] in _SAMPLERS}
 
     def texts(node_id: str) -> set[str]:
         node = graph[node_id]
         return {str((node.get("inputs") or {}).get(name)) for name in _TEXT_INPUTS[node["class_type"]]}
 
     encoders = {
-        i: [e for e in _upstream(graph, _links(n).get(_SAMPLERS[n["class_type"]]), _conditioning_sources)
+        i: [e for e in _upstream(graph, [_links(n).get(_SAMPLERS[n["class_type"]])], _conditioning_sources)
             if graph[e]["class_type"] in _TEXT_INPUTS]
         for i, n in samplers.items()
     }
     first = [
         i for i, n in samplers.items()
-        if samplers.keys().isdisjoint(_upstream(graph, _links(n).get("latent_image"), lambda n: _links(n).values()))
+        if samplers.keys().isdisjoint(_upstream(graph, [_links(n).get("latent_image")]))
     ]
     main = [e for i in first for e in encoders[i]]
     if not all(encoders[i] for i in first) or any(texts(e) != texts(main[0]) for e in main):

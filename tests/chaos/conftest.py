@@ -82,7 +82,7 @@ def tagged_workflow(tmp_path: Path, chaos_id: str, *, name: str | None = None) -
         "1": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 20, "denoise": 1.0}},
         # The marker lives in a node's _meta: real ComfyUI rejects a top-level
         # key that isn't a node.
-        "9": {"class_type": "SaveImage", "inputs": {}, "_meta": {"chaos_id": chaos_id}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}, "_meta": {"chaos_id": chaos_id}},
     }
     path = tmp_path / (name or f"wf_{chaos_id}.json")
     path.write_text(json.dumps(graph))

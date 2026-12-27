@@ -33,7 +33,7 @@ def _workflow(tmp_path: Path, name: str = "wf.json", **extra_node_kwargs: Any) -
     graph = {
         "3": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 20}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "hello"}},
-        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x"}},
+        "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x", "images": ["3", 0]}},
     }
     path.write_text(json.dumps(graph))
     return path
@@ -284,8 +284,9 @@ async def test_check_comfy_reachable_pass_and_fail():
 
 
 def test_workflows_without_a_seed_to_change_are_named():
-    good = {"1": {"class_type": "RandomNoise", "inputs": {"noise_seed": 1}}}
-    bad = {"1": {"class_type": "SomeCustomSampler", "inputs": {"seed": 1}}}
+    save = {"9": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}
+    good = {"1": {"class_type": "KSampler", "inputs": {"seed": 1}}, **save}
+    bad = {"1": {"class_type": "SomeCustomSampler", "inputs": {"seed": 1}}, **save}
     assert preflight.check_seeds([]).status is preflight.Status.SKIP
     assert preflight.check_seeds([("good.json", good)]).status is preflight.Status.PASS
     result = preflight.check_seeds([("good.json", good), ("bad.json", bad)])

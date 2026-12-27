@@ -253,7 +253,7 @@ def check_seeds(workflows: list[tuple[str, dict]]) -> PreflightResult:
             "workflow_seed", Status.WARN,
             f"no seed the controller can change in {', '.join(fixed)}: a rejected image waits for a person instead of "
             "being retried, `regenerate` makes the same image again, and all frames of a sequence look the same",
-            "make the noise with KSampler, KSamplerAdvanced, SamplerCustom or RandomNoise (add_noise on).",
+            "use KSampler, KSamplerAdvanced, SamplerCustom or RandomNoise on the way to the saved image.",
         )
     return PreflightResult("workflow_seed", Status.PASS, f"the seed can be changed in {len(workflows)} workflow(s)")
 

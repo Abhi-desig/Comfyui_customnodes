@@ -124,7 +124,7 @@ def test_config_rejects_unknown_top_level_field(tmp_path):
 def _workflow(tmp_path: Path, name: str = "wf.json") -> Path:
     path = tmp_path / name
     path.write_text(json.dumps({"1": {"class_type": "KSampler", "inputs": {}},
-                                "9": {"class_type": "SaveImage", "inputs": {}}}))
+                                "9": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}}}))
     return path
 
 

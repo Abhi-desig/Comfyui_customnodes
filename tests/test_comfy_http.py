@@ -22,6 +22,7 @@ from comfy_controller.adapters.comfy_http import (
     graph_hash,
     outcome_from_history,
     patch_graph,
+    seed_inputs,
     strip_preview_header,
 )
 from comfy_controller.testing.fake_comfy import FakeComfy, FakeComfyState, Fault
@@ -90,6 +91,12 @@ def _node(class_type: str, **inputs: Any) -> dict[str, Any]:
     return {"class_type": class_type, "inputs": inputs}
 
 
+def _save_all(graph: dict[str, Any]) -> dict[str, Any]:
+    """Save whatever nothing else in the graph uses."""
+    linked = {v[0] for n in graph.values() for v in n["inputs"].values() if isinstance(v, list)}
+    return {**graph, **{f"save{i}": _node("SaveImage", images=[i, 0]) for i in graph if i not in linked}}
+
+
 @pytest.mark.parametrize(
     ("graph", "seeds"),
     [
@@ -101,18 +108,34 @@ def _node(class_type: str, **inputs: Any) -> dict[str, Any]:
         # Hi-res fix: both passes change; different noise stays different, a shared seed stays shared.
         ({"1": _node("KSampler", seed=1), "2": _node("KSampler", seed=2)}, {"1": 50, "2": 51}),
         ({"1": _node("KSampler", seed=["5", 0]), "2": _node("KSampler", seed=["5", 0])}, {"1": 50, "2": 50}),
-        # A refiner adds no noise, so its seed does nothing, whichever comes first.
+        # The sampler that adds noise gets the exact seed, also after the refiner in the file. A
+        # refiner's is set too: ancestral and SDE samplers use it without added noise.
         ({"2": _node("KSamplerAdvanced", add_noise="disable", noise_seed=0),
-          "1": _node("KSamplerAdvanced", add_noise="enable", noise_seed=1)}, {"1": 50}),
-        ({"1": _node("SamplerCustom", add_noise=False, noise_seed=1)}, {}),
+          "1": _node("KSamplerAdvanced", add_noise="enable", noise_seed=1)}, {"1": 50, "2": 51}),
+        ({"1": _node("SamplerCustom", add_noise=False, noise_seed=1)}, {"1": 50}),
         ({"1": _node("DisableNoise"), "2": _node("SamplerCustomAdvanced", noise=["1", 0])}, {}),
     ],
 )
-def test_seed_reaches_every_core_node_that_adds_noise(graph, seeds):
+def test_seed_reaches_every_core_node_that_has_one(graph, seeds):
     """H12: without a KSampler no seed was set, so a retry made the rejected image again."""
+    graph = _save_all(graph)
     patched = patch_graph(graph, seed=50)
     changed = {i: n["inputs"] for i, n in patched.items() if n != graph[i]}
     assert {i: inputs.get("noise_seed", inputs.get("seed")) for i, inputs in changed.items()} == seeds
+
+
+@pytest.mark.parametrize("save", ["SaveImage", "Image Save", "VHS_VideoCombine"])  # the last one is only known by its place
+def test_a_leftover_sampler_is_ignored(save):
+    """It never runs, but it hid the prompt, and its seed hid that a retry changes nothing."""
+    texts = {"+": _text("old"), "-": _text("blurry"), "x": _text("other")}
+    leftover = {"k": _node("KSampler", seed=1, positive=["x", 0]), "n": _node("RandomNoise", noise_seed=1)}
+    graph = {**leftover, **texts, "s": _node("KSampler", seed=1, positive=["+", 0], negative=["-", 0]),
+             "out": _node(save, images=["s", 0])}
+    patched = patch_graph(graph, seed=5, prompt_text="NEW")
+    assert [i for i, n in patched.items() if n != graph[i]] == ["+", "s"]
+
+    custom = {**leftover, "s": _node("SomeCustomSampler", seed=1), "out": _node(save, images=["s", 0])}
+    assert seed_inputs(custom) == []
 
 
 def _text(text: str) -> dict[str, Any]:
@@ -156,7 +179,7 @@ _FLUX = {
 )
 def test_prompt_reaches_the_positive_text_of_the_core_samplers(graph, changed):
     """L-i: without a KSampler it went to the first CLIPTextEncode, here the negative prompt."""
-    graph = {"-": _text("blurry"), "+": _text("old"), **graph}
+    graph = _save_all({"-": _text("blurry"), "+": _text("old"), **graph})
     patched = patch_graph(graph, prompt_text="NEW")
     assert sorted(i for i, n in patched.items() if n != graph[i]) == sorted(changed)
     for node_id in changed:

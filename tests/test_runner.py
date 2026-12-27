@@ -50,7 +50,7 @@ from comfy_controller.testing.fake_judge import FakeJudge
 def _workflow_json(tmp_path: Path, name: str = "wf.json", *, tag: str | None = None) -> str:
     graph: dict[str, Any] = {
         "1": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 20, "denoise": 1.0}},
-        "9": {"class_type": "SaveImage", "inputs": {}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
     }
     if tag is not None:
         graph["__test_workflow_tag__"] = tag
@@ -191,7 +191,7 @@ async def test_graph_rejected_by_comfyui_is_permanent_with_no_retry(tmp_path):
     wf = tmp_path / "bad.json"
     wf.write_text(json.dumps({
         "1": {"class_type": "NoSuchNode", "inputs": {}},
-        "9": {"class_type": "SaveImage", "inputs": {}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
     }))
     fc, comfy = await _make_comfy_pair()
     runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
@@ -913,6 +913,7 @@ async def test_a_flux_workflow_gets_a_new_seed_after_a_rejection(tmp_path):
     wf.write_text(json.dumps({
         "1": {"class_type": "RandomNoise", "inputs": {"noise_seed": 1}},
         "2": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["1", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
     }))
     judge = FakeJudge()
     judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
@@ -927,10 +928,12 @@ async def test_a_flux_workflow_gets_a_new_seed_after_a_rejection(tmp_path):
 
 
 def _no_seed_workflow(tmp_path: Path) -> str:
-    """A refiner-style KSamplerAdvanced (no noise, so no seed) and a mapped text slot."""
+    """A custom sampler, a RandomNoise it doesn't use, and a mapped text slot."""
     wf = tmp_path / "noseed.json"
     wf.write_text(json.dumps({
-        "1": {"class_type": "KSamplerAdvanced", "inputs": {"noise_seed": 1, "add_noise": "disable"}},
+        "1": {"class_type": "SomeCustomSampler", "inputs": {"seed": 1}},
+        "2": {"class_type": "RandomNoise", "inputs": {"noise_seed": 1}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "a chair"}},
     }))
     return str(wf)
@@ -1481,7 +1484,8 @@ def test_prompt_lands_in_the_samplers_positive_node(positive, between, patched_n
     negative prompt."""
     inputs = {"seed": 0, "negative": ["4", 0], **({"positive": positive} if positive else {})}
     graph = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {}}, "3": {"class_type": "KSampler", "inputs": inputs},
-             "4": _clip("blurry"), "6": _clip("a chair"), **between}
+             "4": _clip("blurry"), "6": _clip("a chair"), **between,
+             "9": {"class_type": "SaveImage", "inputs": {"images": ["3", 0]}}}
     patched = _apply_qc_fix(graph, FixProposal(), asset=Asset(id="a", workflow="w", inputs={"prompt": "NEW"}), seed=5)
     assert [i for i, n in patched.items() if "NEW" in n["inputs"].values()] == ([patched_node] if patched_node else [])
     assert patched["3"]["inputs"]["seed"] == 5
