@@ -58,6 +58,7 @@ class FakeClient:
         self.messages = self
         self.truth, self.blind, self.fail_after = truth, blind, fail_after
         self.refuse_after, self.split = refuse_after or {}, split or {}
+        self.sees: dict[str, dict[bytes, dict[str, bool]]] = {}  # a model's own answers, if not the truth
         self.calls: Counter[str] = Counter()
         self.votes: Counter[tuple[str, bytes]] = Counter()
 
@@ -68,7 +69,7 @@ class FakeClient:
         if self.calls[model] > self.refuse_after.get(model, self.calls[model]):
             return SimpleNamespace(stop_reason="refusal", content=[], usage=None)
         image = base64.b64decode(messages[0]["content"][0]["source"]["data"])
-        labels = {c: True for c in CHECKS} if model in self.blind else self.truth[image]
+        labels = {c: True for c in CHECKS} if model in self.blind else self.sees.get(model, self.truth)[image]
         if model in self.split:
             labels = {c: p or self.split[model][self.votes[model, image]] for c, p in labels.items()}
             self.votes[model, image] += 1
@@ -238,6 +239,30 @@ def test_a_catch_the_second_model_overrules_is_a_miss(tmp_path: Path) -> None:
     assert not s.out.exists()
 
 
+@pytest.mark.parametrize(("rejected", "chosen"), [(0, CHEAP), (2, CHEAP), (4, DEAR), (5, DEAR)])
+def test_a_model_that_sends_too_many_good_images_on_saves_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], rejected: int, chosen: str
+) -> None:
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+    client = FakeClient(s.truth)
+    clean = [k for k, labels in s.truth.items() if all(labels.values())]
+    client.sees = {CHEAP: {**s.truth, **{k: dict.fromkeys(CHECKS, False) for k in clean[:rejected]}}}
+
+    assert s.run(client, "--yes") == 0
+
+    assert yaml.safe_load(s.out.read_text())["model"] == chosen
+    out = capsys.readouterr().out
+    assert f"sends {rejected} of 5 all-good images on to {DEAR}" in out
+    assert ("NOT WORTH IT" in out) == (chosen == DEAR)
+
+
+def test_without_good_images_a_cheaper_model_is_not_approved(tmp_path: Path) -> None:
+    s = Setup(tmp_path, clean=0)
+    assert s.run(FakeClient(s.truth), "--yes") == 0
+    assert yaml.safe_load(s.out.read_text())["model"] == DEAR
+
+
 def test_the_second_model_is_always_asked_too(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     s = Setup(tmp_path)
     client = FakeClient(s.truth)
@@ -263,17 +288,14 @@ def test_a_gap_in_the_second_model_matters_only_where_it_is_needed(
 
 
 def test_a_gap_in_the_second_model_cannot_save_a_disproved_approval(tmp_path: Path) -> None:
-    class HalfBlind(FakeClient):
-        """CHEAP misses every bad subject and catches every bad anatomy."""
-
-        async def create(self, *, model: str, **kwargs: Any) -> Any:
-            self.truth = {k: {**v, "subject_present": True} for k, v in s.truth.items()} if model == CHEAP else s.truth
-            return await super().create(model=model, **kwargs)
-
     s = Setup(tmp_path)
     s.out.write_text(yaml.safe_dump({"model": CHEAP}))
 
-    assert s.run(HalfBlind(s.truth, refuse_after={DEAR: 49 * 3}), "--yes") == 1
+    client = FakeClient(s.truth, refuse_after={DEAR: 49 * 3})
+    # CHEAP misses every bad subject and catches every bad anatomy.
+    client.sees = {CHEAP: {k: {**labels, "subject_present": True} for k, labels in s.truth.items()}}
+
+    assert s.run(client, "--yes") == 1
 
     assert not s.out.exists()
 

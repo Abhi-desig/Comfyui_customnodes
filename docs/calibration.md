@@ -113,7 +113,20 @@ has to be under 15% on every check. Change that with `--target`.
 
 "Good images rejected" doesn't block a model, but each one is a wasted retry.
 
-The cheapest model that is OK on every check is saved to
+Under a cheaper model's table there is also:
+
+```
+  It sends 12 of 80 all-good images on to claude-opus-5: about $0.0650 per image,
+  against $0.1180 for claude-opus-5 alone. OK
+```
+
+Every image it fails is paid for twice, once for each model. If it fails so
+many good ones that the two together cost as much as the rubric's `model`
+alone, this says **NOT WORTH IT** and the model isn't approved, however accurate.
+The same happens when the CSV has no all-good images, because then there is
+nothing to measure this on. The prices are estimates.
+
+The cheapest model that is OK on all of this is saved to
 `config/judge_calibration.yaml`. If there is none, the command says so, saves
 nothing and exits with code 1. (Code 2 means there was something to fix, such
 as the CSV.)

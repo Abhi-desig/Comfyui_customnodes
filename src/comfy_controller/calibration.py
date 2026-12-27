@@ -304,11 +304,15 @@ def run(args: argparse.Namespace, client: Any) -> int:
         # A cheaper model is measured together with the rubric's own, because that is how it will be used.
         second_model = rubric.model if rubric.votes_first(model) else None
         answers, gaps, unanswered, silent = [], [], [], set()
+        good = good_sent_on = 0
         for i in images:
             first = votes[i.key, model, version][:n]
             second = votes[i.key, second_model, version][:n] if second_model else None
             # The second model is only needed where the first one failed something.
             second_needed = second is not None and not all(all(v.values()) for v in first)
+            if len(first) == n and all(i.labels.values()):
+                good += 1
+                good_sent_on += second_needed
             if len(first) < n:
                 unanswered.append(i.path.name)
                 silent.add(model)
@@ -328,9 +332,18 @@ def run(args: argparse.Namespace, client: Any) -> int:
             missed = _cell(r["missed"], r["human_failures"])
             rejected = _cell(r["false_rejects"], r["human_passes"])
             print(f"  {check:24}{missed:24}{rejected:24}{problem_with(r['missed'], r['human_failures'], args.target) or 'OK'}")
+        # Every image it sends on is paid for twice, so a model that fails nearly everything saves nothing.
+        saves = True
+        if second_model:
+            alone, first_cost = (n * sum(call_cost(rubric, m, i) for i in images) / len(images) for m in (second_model, model))
+            both = first_cost + (good_sent_on / good if good else 1) * alone
+            saves = both < alone
+            print(f"  It sends {good_sent_on} of {good} all-good images on to {second_model}: about ${both:.4f} per image,")
+            print(f"  against ${alone:.4f} for {second_model} alone. {'OK' if saves else 'NOT WORTH IT'}")
         # Too many misses even if the second model filled its gaps exactly like the person did.
         best = [measure(check, answers + [(i, i.labels) for i in gaps]) for check in checks]
-        if model not in silent and any(problem_with(r["missed"], r["human_failures"], args.target) for r in best):
+        accurate = not any(problem_with(r["missed"], r["human_failures"], args.target) for r in best)
+        if model not in silent and not (accurate and saves):
             disproved.add(model)
         if chosen or blocked or model in disproved:
             continue
@@ -347,7 +360,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
             print(f"\n{who} did not answer for {len(unanswered)} images: {', '.join(unanswered)}")
             print("No model was approved. Run the same command again, or remove those rows if they keep failing.")
         else:
-            print(f"\nNo model is proven to miss less than {args.target:.0%} on every check. No model was approved.")
+            print("\nNo model is OK on everything above. No model was approved.")
         if out.exists():
             try:
                 approved = yaml.safe_load(out.read_text())["model"]
@@ -373,7 +386,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         "rubric_hash": rubric_hash(rubric),  # last: it shows the judge that the file is complete
     }
     out.write_text("# Written by comfy_controller.calibration. Don't edit by hand.\n" + yaml.safe_dump(result, sort_keys=False))
-    print(f"\nCheapest model that is accurate enough: {model}. Saved to {out}")
+    print(f"\nApproved: {model}. Saved to {out}")
     return 0
 
 
