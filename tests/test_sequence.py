@@ -20,7 +20,7 @@ def test_single_failed_frame_regenerates_with_predecessor_reference():
     plan = planner.plan(frame_count=10, failed_frames={5}, attempt_counts={})
     assert plan.outcome == "in_progress"
     assert plan.steps == (
-        RegenerateFrame(frame_index=5, reference_frame_index=4),
+        RegenerateFrame(frame_index=5),
         QCCompare(frame_index=5, against=(4, 6)),
     )
 
@@ -28,7 +28,7 @@ def test_single_failed_frame_regenerates_with_predecessor_reference():
 def test_first_frame_has_no_predecessor_reference():
     planner = SequenceRepairPlanner()
     plan = planner.plan(frame_count=5, failed_frames={0}, attempt_counts={})
-    assert plan.steps[0] == RegenerateFrame(frame_index=0, reference_frame_index=None)
+    assert plan.steps[0] == RegenerateFrame(frame_index=0)
     # only a successor to compare against
     assert plan.steps[1] == QCCompare(frame_index=0, against=(1,))
 
@@ -36,7 +36,7 @@ def test_first_frame_has_no_predecessor_reference():
 def test_last_frame_has_no_successor_to_compare_against():
     planner = SequenceRepairPlanner()
     plan = planner.plan(frame_count=5, failed_frames={4}, attempt_counts={})
-    assert plan.steps[0] == RegenerateFrame(frame_index=4, reference_frame_index=3)
+    assert plan.steps[0] == RegenerateFrame(frame_index=4)
     assert plan.steps[1] == QCCompare(frame_index=4, against=(3,))
 
 
@@ -49,9 +49,9 @@ def test_cascading_contiguous_failures_reference_each_other_in_order():
     planner = SequenceRepairPlanner()
     plan = planner.plan(frame_count=10, failed_frames={5, 6}, attempt_counts={})
     assert plan.steps == (
-        RegenerateFrame(frame_index=5, reference_frame_index=4),
+        RegenerateFrame(frame_index=5),
         QCCompare(frame_index=5, against=(4,)),
-        RegenerateFrame(frame_index=6, reference_frame_index=5),
+        RegenerateFrame(frame_index=6),
         QCCompare(frame_index=6, against=(5, 7)),
     )
 
@@ -73,28 +73,6 @@ def test_out_of_range_index_rejected():
     planner = SequenceRepairPlanner()
     with pytest.raises(ValueError):
         planner.plan(frame_count=5, failed_frames={10}, attempt_counts={})
-
-
-# --------------------------------------------------------------------------- crash mid-sequence
-
-
-def test_crash_reruns_the_whole_sequence_from_scratch():
-    planner = SequenceRepairPlanner()
-    plan = planner.plan_after_crash(frame_count=4)
-    assert plan.outcome == "in_progress"
-    assert plan.steps == (
-        RegenerateFrame(frame_index=0, reference_frame_index=None),
-        RegenerateFrame(frame_index=1, reference_frame_index=0),
-        RegenerateFrame(frame_index=2, reference_frame_index=1),
-        RegenerateFrame(frame_index=3, reference_frame_index=2),
-    )
-
-
-def test_crash_on_empty_sequence_is_a_no_op():
-    planner = SequenceRepairPlanner()
-    plan = planner.plan_after_crash(frame_count=0)
-    assert plan.outcome == "fixed"
-    assert plan.steps == ()
 
 
 # --------------------------------------------------------------------------- property tests

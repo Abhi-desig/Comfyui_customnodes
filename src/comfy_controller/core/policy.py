@@ -4,7 +4,7 @@ No I/O, no async, no network, no `time.sleep`. Every time-dependent piece takes 
 injected `now()` callable so tests are deterministic. The controller (elsewhere)
 is responsible for actually sleeping and for persisting the resulting state in
 SQLite — nothing here holds state that would be lost to `kill -9`, except the
-CircuitBreaker/GlobalBreaker objects themselves, which the controller must
+CircuitBreaker objects themselves, which the controller must
 reconstruct from persisted counters at startup if it wants breaker state to
 survive a restart.
 """
@@ -73,6 +73,8 @@ _DEFAULT_RULES: tuple[_Rule, ...] = (
         ErrorClass.TEMPORARY,
         message_substrings=("server busy", "queue is full", "try again later"),
     ),
+    # A ComfyUI restart forgot the prompt (comfy_http.py): nothing ran, so run it again.
+    _Rule(ErrorClass.TEMPORARY, type_substrings=("PromptLost",)),
     # --- PERMANENT ----------------------------------------------------------
     # Missing files / models / checkpoints: retrying changes nothing.
     _Rule(
@@ -314,60 +316,3 @@ class CircuitBreaker:
             p.state = BreakerState.OPEN
             p.opened_at = self._now()
             p.cooldown_s = self._base_cooldown_s
-
-
-class GlobalBreaker:
-    """Trips on conditions no per-partition retry or isolation can fix:
-    repeated ComfyUI crashes regardless of which job was running, disk full,
-    or a budget ceiling. Independent of `CircuitBreaker` partitioning — this
-    is a single latch for the whole batch.
-
-    Once tripped it stays tripped: these conditions need an operator, not a
-    timer, so there is no automatic half-open/cooldown recovery. Call
-    `reset()` explicitly once the operator has intervened.
-    """
-
-    def __init__(
-        self,
-        now: Callable[[], float],
-        crash_threshold: int = 3,
-        crash_window_s: float = 600.0,
-    ) -> None:
-        self._now = now
-        self._crash_threshold = crash_threshold
-        self._crash_window_s = crash_window_s
-        self._crash_times: list[float] = []
-        self._tripped = False
-        self._reason: str | None = None
-
-    def record_crash(self) -> None:
-        """Call once per ComfyUI worker crash/restart, regardless of which job
-        was running when it happened. Crashes outside the rolling window age
-        out, so a slow trickle of unrelated one-off crashes doesn't trip this."""
-        if self._tripped:
-            return
-        now = self._now()
-        self._crash_times = [t for t in self._crash_times if now - t <= self._crash_window_s]
-        self._crash_times.append(now)
-        if len(self._crash_times) >= self._crash_threshold:
-            self._trip(f"repeated_crashes:{len(self._crash_times)}_in_{self._crash_window_s}s")
-
-    def trip(self, reason: str) -> None:
-        """For one-shot conditions the caller detects itself (disk full, budget ceiling)."""
-        self._trip(reason)
-
-    def _trip(self, reason: str) -> None:
-        self._tripped = True
-        self._reason = reason
-
-    def is_tripped(self) -> bool:
-        return self._tripped
-
-    @property
-    def reason(self) -> str | None:
-        return self._reason
-
-    def reset(self) -> None:
-        self._tripped = False
-        self._reason = None
-        self._crash_times.clear()

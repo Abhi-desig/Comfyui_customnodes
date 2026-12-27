@@ -40,10 +40,8 @@ class ComfyPort(Protocol):
         executed, execution_error, execution_success, execution_interrupted."""
         ...
 
-    async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome: ...
-
-    async def queue_depth(self) -> tuple[int, int]:
-        """(running, pending). Note ComfyUI returns arrays of tuples, not dicts."""
+    async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+        """Must also return an outcome that arrived before anyone started waiting."""
         ...
 
     async def history(self, prompt_id: str) -> dict[str, Any] | None: ...
@@ -57,7 +55,10 @@ class ComfyPort(Protocol):
         """POST /free. Sets flags consumed *between* jobs; not synchronous."""
         ...
 
-    async def interrupt(self, prompt_id: str | None = None) -> None: ...
+    async def interrupt(self, prompt_id: str | None = None) -> None:
+        """With a prompt_id: make sure that prompt does not run -- stop it if
+        running, remove it if still queued. Without: stop whatever runs."""
+        ...
 
 
 @runtime_checkable
@@ -66,10 +67,7 @@ class SupervisorPort(Protocol):
 
     async def assess(self) -> HealthVerdict: ...
     async def restart(self, reason: str) -> bool:
-        """Returns False when the restart-intensity ceiling is hit (hold + alert)."""
-        ...
-    async def maybe_recycle(self, jobs_since_start: int) -> bool:
-        """Proactive recycle every N jobs, before rot sets in."""
+        """Returns False when the restart-intensity ceiling is hit or the relaunch fails (hold + alert)."""
         ...
 
 

@@ -2,25 +2,25 @@
 # ops/deadman.sh
 #
 # The dead-man's switch for an unattended overnight run on a rented GPU pod
-# (RunPod Secure Cloud / Lambda on-demand / Vast). Highest-value file in
-# ops/: everything else here just makes the run go better; this is what
-# caps the damage when it doesn't.
+# (RunPod Secure Cloud / Lambda on-demand). Highest-value file in ops/:
+# everything else here just makes the run go better; this is what caps the
+# damage when it doesn't.
 #
-# Why three independent layers, and why the outer one must not depend on
-# the controller being alive: an idle H100 left running over a weekend is
-# roughly $95, and none of RunPod / Vast / Lambda auto-stops an idle *Pod*
+# Why independent layers, and why the outer one must not depend on the
+# controller being alive: an idle H100 left running over a weekend is
+# roughly $95, and neither RunPod nor Lambda auto-stops an idle *Pod*
 # (RunPod's idle-timeout auto-stop is a Serverless-only feature -- it does
 # not apply to a Secure Cloud Pod). So "the controller will handle it" is
 # not a safe assumption; the controller is exactly the thing that can fail
 # to even start.
 #
-#   Layer 1 -- arm-boot-shutdown (this script, run once at boot, BEFORE the
-#              controller starts): `shutdown -h +N`. Holds even if the
-#              controller, or this very script's layer 2, never runs at
-#              all. This is the backstop for "nothing else on this box
-#              works." It is intentionally NOT re-armed by anything --
-#              re-arming it would make it depend on something being alive,
-#              which defeats the point.
+#   Layer 1 -- the hard ceiling: `terminate "layer1 ceiling"` fires
+#              DEADMAN_HARD_CEILING_MIN after boot, armed by
+#              deploy/comfy-deadman-ceiling.timer (OnBootSec, fixed from
+#              boot, so re-running nothing can push it later) or, on a pod
+#              with no systemd, by ops/pod_entrypoint.sh. It calls the
+#              provider API like every other layer: halting the OS alone
+#              does not reliably stop the bill.
 #
 #   Layer 2 -- check-heartbeat (this script, run every few minutes by
 #              deploy/comfy-deadman.timer): if the controller's heartbeat
@@ -60,26 +60,34 @@
 #              the process that layer 1 exists specifically to not trust.
 #
 # Usage:
-#   ops/deadman.sh arm-boot-shutdown   # layer 1 -- see deploy/comfy-deadman-boot.service
 #   ops/deadman.sh check-heartbeat     # layer 2 -- see deploy/comfy-deadman.service + .timer
-#   ops/deadman.sh terminate <reason>  # unconditional terminate -- see
-#                                       # deploy/comfy-controller.service's ExecStopPost
-#                                       # (fires proactively on a CLEAN controller exit,
-#                                       # instead of waiting for the heartbeat to go stale)
+#   ops/deadman.sh terminate <reason>  # unconditional terminate: layer 1's ceiling, and
+#                                       # ops/on_controller_stop.sh on a CLEAN controller exit
 #   ops/deadman.sh status              # human-readable report of both layers
 #
-# Safe to re-run: arm-boot-shutdown simply reschedules the same fixed
-# ceiling (systemd's `shutdown` overwrites any previously scheduled
-# shutdown rather than stacking), and check-heartbeat is a pure read unless
-# it actually decides to terminate. `terminate` is intentionally NOT
+# Safe to re-run: check-heartbeat is a pure read unless it actually decides
+# to terminate. `terminate` is intentionally NOT
 # idempotent-safe to call twice in the sense of "harmless no-op" -- calling
 # it again just re-attempts termination, which is fine (terminating an
 # already-terminating/terminated instance is not harmful).
 
 set -euo pipefail
 
+# The provider key lives only in this root-only file. Reading it here (rather
+# than in every caller) keeps it out of the environment of anything the
+# callers start as the comfy user.
+DEADMAN_ENV_FILE="${COMFY_CONFIG_DIR:-/etc/comfy-controller}/deadman.env"
+# Strip Windows line endings (systemd tolerated them; bash runs a lone "\r" as
+# a command), and never let a bad line stop the switch itself.
+if [ -r "${DEADMAN_ENV_FILE}" ]; then
+    set -a
+    # eval, not `. <(...)`: sourcing a process substitution fails silently in bash 3.2.
+    eval "$(tr -d '\r' < "${DEADMAN_ENV_FILE}")" || echo "[deadman] WARNING: errors in ${DEADMAN_ENV_FILE}" >&2
+    set +a
+fi
+
 # --------------------------------------------------------------------------
-# Configuration (override via environment; see ops/env.example)
+# Configuration (override via environment; see ops/env/*.env.example)
 
 # Layer 1: fixed ceiling from boot. Generous enough to cover a legitimate
 # long overnight batch with margin, short enough that "the controller never
@@ -110,7 +118,8 @@ DEADMAN_HARD_CEILING_MIN="${DEADMAN_HARD_CEILING_MIN:-660}"   # 11h
 #     tolerates that for DEADMAN_STARTUP_GRACE_MIN -- past that, a still-
 #     missing file is treated the same as a dead controller (fail *safe*,
 #     not a false alarm).
-DEADMAN_HEARTBEAT_FILE="${DEADMAN_HEARTBEAT_FILE:-/opt/comfy-controller/.comfy_supervisor/heartbeat}"
+# One name for this path everywhere: the controller reads COMFYCTL_HEARTBEAT_FILE too.
+DEADMAN_HEARTBEAT_FILE="${COMFYCTL_HEARTBEAT_FILE:-/opt/comfy-controller/.comfy_supervisor/heartbeat}"
 DEADMAN_HEARTBEAT_STALE_MIN="${DEADMAN_HEARTBEAT_STALE_MIN:-20}"
 
 # How long a MISSING heartbeat file is tolerated as "still starting up"
@@ -127,7 +136,7 @@ DEADMAN_STARTUP_GRACE_MIN="${DEADMAN_STARTUP_GRACE_MIN:-15}"
 DEADMAN_BOOT_MARKER_FILE="${DEADMAN_BOOT_MARKER_FILE:-/run/comfy-controller/deadman-boot-seen}"
 
 # Cloud provider for layer 2's API-based termination. One of:
-# runpod | lambda | vast | none
+# runpod | lambda | none
 DEADMAN_PROVIDER="${DEADMAN_PROVIDER:-none}"
 
 DEADMAN_LOG_FILE="${DEADMAN_LOG_FILE:-/var/log/comfy-controller/deadman.log}"
@@ -146,89 +155,29 @@ log() {
     printf '[deadman] %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "${DEADMAN_LOG_FILE}" >&2 || true
 }
 
-# --------------------------------------------------------------------------
-# Layer 1
-
-arm_boot_shutdown() {
-    log "arming layer-1 hard ceiling: shutdown -h +${DEADMAN_HARD_CEILING_MIN} (fixed; not re-armed by anything)"
-
-    # `shutdown -h +N` overwrites any previously scheduled shutdown rather
-    # than stacking, which is what makes re-running this safe. But
-    # shutdown(8)'s `+N` form talks to systemd-logind over D-Bus, and this
-    # unit intentionally runs at `After=local-fs.target` -- before
-    # dbus.service/systemd-logind.service are necessarily up (see
-    # deploy/comfy-deadman-boot.service's own comment). If that call fails,
-    # do NOT just log a warning and move on: fall back to a mechanism that
-    # does not depend on logind at all, because this is the one layer that
-    # is supposed to hold even when everything else on the box is broken.
-    if shutdown -h "+${DEADMAN_HARD_CEILING_MIN}" \
-        "comfy-controller dead-man's switch layer 1: unconditional shutdown ${DEADMAN_HARD_CEILING_MIN}min after boot"
-    then
-        log "layer-1 armed via 'shutdown -h +N'. This will fire even if the controller and layer 2 never run."
-        return 0
-    fi
-
-    log "WARNING: 'shutdown -h +${DEADMAN_HARD_CEILING_MIN}' failed -- likely systemd-logind/D-Bus isn't up yet" \
-        "(early boot) or shutdown(8) isn't wired to it on this host (common in a bare container). Falling" \
-        "back to a mechanism that does not depend on logind."
-
-    if arm_boot_shutdown_via_at; then
-        return 0
-    fi
-
-    if arm_boot_shutdown_via_background_sleep; then
-        return 0
-    fi
-
-    log "CRITICAL: every layer-1 arming mechanism failed -- this instance has NO boot-ceiling shutdown armed." \
-        "This is the single highest-severity state this script can be in; see docs/runbook.md sect 6."
-    return 1
+# A minutes setting that isn't a whole number used to break the arithmetic
+# (exit before terminating) or, for a word like "twenty", evaluate to 0 and
+# kill the box on every check (L-f). Fall back to the default, loudly.
+_int_or_default() {
+    value="${!1:-}"
+    case "${value}" in
+        ''|*[!0-9]*)
+            log "CRITICAL: $1='${value}' is not a whole number of minutes -- using the default $2"
+            printf -v "$1" '%s' "$2"
+            ;;
+    esac
 }
+_int_or_default DEADMAN_HARD_CEILING_MIN 660
+_int_or_default DEADMAN_HEARTBEAT_STALE_MIN 20
+_int_or_default DEADMAN_STARTUP_GRACE_MIN 15
 
-# Fallback A: an `at` job. Still goes through userspace (atd), but does not
-# require D-Bus/logind the way `shutdown -h +N` does.
-arm_boot_shutdown_via_at() {
-    command -v at >/dev/null 2>&1 || { log "'at' is not installed -- skipping the at(1) fallback"; return 1; }
-
-    if command -v systemctl >/dev/null 2>&1; then
-        if ! systemctl is-active --quiet atd 2>/dev/null && ! pgrep -x atd >/dev/null 2>&1; then
-            log "'at' is installed but atd does not appear to be running -- an 'at' job would never fire; skipping"
-            return 1
-        fi
-    fi
-
-    if printf '%s\n' "systemctl poweroff --force --force 2>/dev/null || echo o > /proc/sysrq-trigger 2>/dev/null || true" \
-        | at "now + ${DEADMAN_HARD_CEILING_MIN} minutes" >/dev/null 2>&1
-    then
-        log "layer-1 armed via an 'at' job (fires in ${DEADMAN_HARD_CEILING_MIN}min, independent of logind)."
-        return 0
-    fi
-
-    log "'at' job submission failed"
-    return 1
-}
-
-# Fallback B: a fully detached background process. Last resort -- bypasses
-# shutdown(8)/logind/atd entirely: it just sleeps for the ceiling in its own
-# session (so it survives this script, and this unit, exiting) and then
-# powers off directly. Deliberately minimal (no logging inside the child)
-# so this fallback can't itself fail for a reason unrelated to actually
-# powering the box off.
-arm_boot_shutdown_via_background_sleep() {
-    command -v setsid >/dev/null 2>&1 || {
-        log "'setsid' is not available -- cannot fully detach the background-sleep fallback; skipping"
-        return 1
-    }
-
-    ceiling_s=$(( DEADMAN_HARD_CEILING_MIN * 60 ))
-
-    setsid sh -c "sleep ${ceiling_s} && { systemctl poweroff --force --force 2>/dev/null || echo o > /proc/sysrq-trigger 2>/dev/null || true; }" \
-        </dev/null >/dev/null 2>&1 &
-    disown
-
-    log "layer-1 armed via a detached background sleep+poweroff (fires in ${DEADMAN_HARD_CEILING_MIN}min /" \
-        "${ceiling_s}s, independent of logind/atd)."
-    return 0
+# Slack alert for the safety-switch paths, which run when the controller
+# can't send its own. Never blocks or fails the caller (R6).
+notify() {
+    [ -n "${SLACK_WEBHOOK_URL:-}" ] || return 0
+    text="$(printf '%s' "comfy-controller dead-man's switch on $(hostname): $*" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    curl -sS --max-time 5 -H 'Content-Type: application/json' -d "{\"text\":\"${text}\"}" \
+        "${SLACK_WEBHOOK_URL}" >/dev/null 2>&1 || log "Slack notify failed (ignored)"
 }
 
 # --------------------------------------------------------------------------
@@ -317,6 +266,7 @@ terminate_instance() {
     provider_terminated=0
 
     log "CRITICAL: terminating instance (reason: ${reason}); provider=${DEADMAN_PROVIDER}"
+    notify "terminating this instance (${reason}); provider=${DEADMAN_PROVIDER}"
 
     case "${DEADMAN_PROVIDER}" in
         runpod)
@@ -326,10 +276,6 @@ terminate_instance() {
         lambda)
             if lambda_terminate; then provider_terminated=1
             else log "lambda_terminate failed or not configured -- falling back to local shutdown"; fi
-            ;;
-        vast)
-            if vast_terminate; then provider_terminated=1
-            else log "vast_terminate failed or not configured -- falling back to local shutdown"; fi
             ;;
         none)   log "DEADMAN_PROVIDER=none -- no provider API configured, going straight to local shutdown" ;;
         *)      log "unknown DEADMAN_PROVIDER=${DEADMAN_PROVIDER} -- falling back to local shutdown" ;;
@@ -371,6 +317,7 @@ terminate_instance() {
     log "CRITICAL: every local shutdown/escalation path failed -- instance is NOT confirmed stopped." \
         "provider=${DEADMAN_PROVIDER} provider_terminated=${provider_terminated} reason=${reason}." \
         "Go to the provider's console NOW -- see docs/runbook.md sect 7."
+    [ "${provider_terminated}" -eq 1 ] || notify "FAILED to stop this instance (${reason}) -- check the provider console NOW"
     return 1
 }
 
@@ -509,51 +456,19 @@ lambda_terminate() {
     esac
 }
 
-vast_terminate() {
-    # Best-effort skeleton -- verify against Vast.ai's *current* API docs
-    # before relying on this in production.
-    #
-    # TODO(operator): fill in / verify:
-    #   1. VAST_API_KEY     (env var, read below)
-    #   2. VAST_INSTANCE_ID (env var, read below)
-    #   3. The exact current endpoint + method for "destroy this instance"
-    #      from Vast.ai's own API reference.
-    if [ -z "${VAST_API_KEY:-}" ] || [ -z "${VAST_INSTANCE_ID:-}" ]; then
-        log "VAST_API_KEY / VAST_INSTANCE_ID not set -- required for DEADMAN_PROVIDER=vast"
-        return 1
-    fi
-
-    log "TODO: Vast.ai terminate API call is not filled in -- see vast_terminate() in this file."
-    log "      Instance ${VAST_INSTANCE_ID} was NOT terminated via the Vast API."
-    return 1
-}
-
 # --------------------------------------------------------------------------
 # status: human-readable report for the runbook's "verify the dead-man's
 # switch actually armed" step.
 
 status() {
     echo "== dead-man's switch status =="
-    echo "-- layer 1 (fixed boot ceiling) --"
-    if command -v shutdown >/dev/null 2>&1 && [ -r /run/systemd/shutdown/scheduled ]; then
-        cat /run/systemd/shutdown/scheduled
+    echo "-- layer 1 (terminate ${DEADMAN_HARD_CEILING_MIN}min after boot) --"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl list-timers comfy-deadman-ceiling.timer --no-pager 2>&1 || true
+    elif pgrep -f 'layer1 ceiling' >/dev/null 2>&1; then
+        echo "armed by ops/pod_entrypoint.sh (background ceiling process is running)"
     else
-        echo "no scheduled-shutdown file found at /run/systemd/shutdown/scheduled"
-        echo "(also check: shutdown -c prints nothing to cancel if none is armed)"
-        echo
-        echo "-- layer 1 fallback mechanisms (only relevant if 'shutdown -h +N' itself failed to arm) --"
-        if command -v atq >/dev/null 2>&1; then
-            echo "at queue:"
-            atq 2>/dev/null | sed 's/^/  /' || echo "  (could not read the at queue)"
-        else
-            echo "'at' not installed -- the at(1) fallback could not have armed"
-        fi
-        if pgrep -f 'sleep [0-9]+ && { systemctl poweroff' >/dev/null 2>&1; then
-            echo "a detached background sleep+poweroff fallback process IS running"
-        else
-            echo "no detached background sleep+poweroff fallback process found"
-        fi
-        echo "if none of the above show anything armed, layer 1 is genuinely NOT armed -- see docs/runbook.md sect 6"
+        echo "NOT armed: no systemd timer and no pod_entrypoint.sh ceiling process -- see docs/runbook.md sect 6"
     fi
     echo
     echo "-- layer 2 (heartbeat watchdog) --"
@@ -584,12 +499,11 @@ status() {
 # --------------------------------------------------------------------------
 
 case "${1:-}" in
-    arm-boot-shutdown) arm_boot_shutdown ;;
     check-heartbeat)   check_heartbeat ;;
     terminate)         terminate_instance "${2:?usage: $0 terminate <reason>}" ;;
     status)            status ;;
     *)
-        echo "usage: $0 {arm-boot-shutdown|check-heartbeat|terminate <reason>|status}" >&2
+        echo "usage: $0 {check-heartbeat|terminate <reason>|status}" >&2
         exit 2
         ;;
 esac

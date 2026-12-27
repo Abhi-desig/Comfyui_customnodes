@@ -1,0 +1,14 @@
+# deploy/comfy-deadman-ceiling.service
+#
+# Fired by comfy-deadman-ceiling.timer. Calls the provider's terminate API
+# (falling back to a local shutdown) -- halting the OS alone does not
+# reliably stop billing. No [Install]: the timer owns it.
+
+[Unit]
+Description=Dead-man's switch layer 1: hard ceiling reached, terminate the instance
+
+[Service]
+Type=oneshot
+# "-": a missing file must never stop the safety switch from running.
+EnvironmentFile=-/etc/comfy-controller/comfy.env
+ExecStart=/opt/comfy-controller/ops/deadman.sh terminate "layer1 ceiling"

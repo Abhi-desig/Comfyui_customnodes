@@ -11,8 +11,12 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from comfy_controller.adapters import comfy_http
+from comfy_controller.core.policy import DEFAULT_CLASSIFIER
+from comfy_controller.models import ErrorClass
 from comfy_controller.adapters.comfy_http import (
     ComfyHTTP,
+    ComfyValidationError,
     QueueEntry,
     _parse_queue_entries,
     graph_hash,
@@ -195,10 +199,121 @@ async def test_node_error_populates_execution_error(fake_comfy):
         await comfy.close()
 
 
-# ------------------------------------------------------------------- queue depth
+# ------------------------------------------------------------- rejected graphs
 
 
-async def test_queue_depth_counts_running_and_pending_from_tuples(fake_comfy):
+@pytest.mark.parametrize(
+    ("graph", "kind"),
+    [
+        ({"1": {"class_type": "NoSuchNode", "inputs": {}}, "9": SAMPLE_GRAPH["9"]}, "missing_node_type"),
+        ({"1": SAMPLE_GRAPH["1"]}, "prompt_no_outputs"),
+        (SAMPLE_GRAPH, "prompt_outputs_failed_validation"),
+    ],
+)
+async def test_http_400_rejection_raises_validation_error(fake_comfy, comfy: ComfyHTTP, graph, kind):
+    """M1: real ComfyUI answers a bad graph with HTTP 400 (node_errors empty
+    for the first two kinds); that must be a validation error, not UNKNOWN."""
+    fc, _ = fake_comfy
+    fc.state.reject_node_errors = {"3": {"errors": [{"type": "value_not_in_list"}]}}
+    with pytest.raises(ComfyValidationError, match=kind):
+        await comfy.submit(graph, job_key="bad")
+    assert fc.state.submitted_count == 0
+
+
+async def test_200_with_node_errors_stops_the_prompt_and_raises():
+    """M1: a 200 can still carry node_errors -- the prompt was queued with
+    some outputs dropped. It must be interrupted (it is usually already
+    running) and taken back out of the queue."""
+    fc = FakeComfy()
+    original = fc._post_prompt
+    accepted: list[str] = []
+
+    async def drops_an_output(request: web.Request) -> web.Response:
+        body = json.loads((await original(request)).body)
+        accepted.append(body["prompt_id"])
+        body["node_errors"] = {"9": {"errors": [{"type": "required_input_missing"}]}}
+        return web.json_response(body)
+
+    fc._post_prompt = drops_an_output  # type: ignore[method-assign]
+    base_url = await fc.start()
+    fc._worker.cancel()  # keep the job pending so the delete is visible
+    comfy = ComfyHTTP(base_url)
+    try:
+        with pytest.raises(ComfyValidationError):
+            await comfy.submit(SAMPLE_GRAPH, job_key="partial")
+        assert fc.state.submitted_count == 1
+        assert fc.state.interrupted == accepted  # stopped if running
+        assert fc._queue == []  # and dropped if still queued
+    finally:
+        await comfy.close()
+        await fc.stop()
+
+
+# ------------------------------------------------------------ lost replies
+
+
+async def test_lost_reply_does_not_queue_the_prompt_twice(fake_comfy, comfy: ComfyHTTP):
+    """M2: ComfyUI queued the job, then the reply was lost. Retrying the POST
+    blind queued it a second time; now the client's own prompt_id is looked up."""
+    fc, _ = fake_comfy
+    fc.state.queue_then_drop_response = True
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="once")
+    assert fc.state.submitted_count == 1
+    assert (await comfy.await_outcome(prompt_id, timeout=5)).succeeded  # the id of the job that ran
+
+
+async def test_lost_request_is_resubmitted_once_with_the_same_id():
+    """M2: the connection dropped before ComfyUI queued anything -- the
+    lookup finds nothing, so the same prompt is sent once more, same id."""
+    fc = FakeComfy()
+    original = fc._post_prompt
+    seen: list[str] = []
+
+    async def drop_first_request(request: web.Request) -> web.Response:
+        seen.append((await request.json())["prompt_id"])
+        if len(seen) == 1:
+            assert request.transport is not None
+            request.transport.close()
+            raise web.HTTPInternalServerError()
+        return await original(request)
+
+    fc._post_prompt = drop_first_request  # type: ignore[method-assign]
+    comfy = ComfyHTTP(await fc.start())
+    try:
+        prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="again")
+        assert seen == [prompt_id, prompt_id]
+        assert fc.state.submitted_count == 1
+    finally:
+        await comfy.close()
+        await fc.stop()
+
+
+async def test_comfyui_that_ignores_our_prompt_id_is_a_clear_error():
+    """Review: an old ComfyUI picks its own id; without this every job would
+    later look lost instead of failing once with the reason."""
+    fc = FakeComfy()
+    original = fc._post_prompt
+
+    async def own_id(request: web.Request) -> web.Response:
+        body = json.loads((await original(request)).body)
+        body["prompt_id"] = "server-made-id"
+        return web.json_response(body)
+
+    fc._post_prompt = own_id  # type: ignore[method-assign]
+    comfy = ComfyHTTP(await fc.start())
+    try:
+        with pytest.raises(RuntimeError, match="ignored our prompt_id"):
+            await comfy.submit(SAMPLE_GRAPH, job_key="old-comfyui")
+        assert "server-made-id" in fc.state.interrupted  # the job it queued under its own id is stopped
+    finally:
+        await comfy.close()
+        await fc.stop()
+
+
+# ------------------------------------------------------------------- queue ids
+
+
+async def test_queue_ids_reads_running_and_pending_from_tuples(fake_comfy):
     fc, base_url = fake_comfy
     fc.state.fault = Fault.SLOW
     fc.state.fault_after_n_jobs = 0
@@ -208,16 +323,42 @@ async def test_queue_depth_counts_running_and_pending_from_tuples(fake_comfy):
     try:
         running_id = await comfy.submit(SAMPLE_GRAPH, job_key="job-running")
         await asyncio.sleep(0.05)  # let FakeComfy pick it up as "running"
-        await comfy.submit(SAMPLE_GRAPH, job_key="job-pending-1")
-        await comfy.submit(SAMPLE_GRAPH, job_key="job-pending-2")
+        pending_id = await comfy.submit(SAMPLE_GRAPH, job_key="job-pending")
 
-        running, pending = await comfy.queue_depth()
-        assert running == 1
-        assert pending == 2
+        assert await comfy.queue_ids() == {running_id, pending_id}
 
         await comfy.await_outcome(running_id, timeout=5)  # drain so fixture teardown is clean
     finally:
         await comfy.close()
+
+
+# ------------------------------------------------------------- lost prompts
+
+
+async def test_prompt_lost_in_a_comfyui_restart_is_reported_on_reconnect(fake_comfy, comfy: ComfyHTTP):
+    """H10: a restart empties ComfyUI's in-memory queue. The reconnect that
+    follows must report the prompt lost at once, not after the full timeout."""
+    fc, _ = fake_comfy
+    fc.state.fault = Fault.ZOMBIE  # keeps the job in the queue until the restart
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="lost")
+    await fc.restart()
+    outcome = await comfy.await_outcome(prompt_id, timeout=10)
+    assert outcome.error is not None and outcome.error.exception_type == "PromptLost"
+    assert DEFAULT_CLASSIFIER.classify(outcome.error) is ErrorClass.TEMPORARY
+
+
+async def test_prompt_lost_without_a_reconnect_is_found_by_the_periodic_check(fake_comfy, comfy: ComfyHTTP, monkeypatch):
+    """H10: no websocket drop to trigger a reconcile -- the sliced wait itself
+    must notice ComfyUI no longer knows the prompt."""
+    monkeypatch.setattr(comfy_http, "_LOST_CHECK_S", 0.2)
+    fc, _ = fake_comfy
+    fc.state.fault = Fault.ZOMBIE
+    prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="lost")
+    await asyncio.sleep(0.1)
+    fc._running = None  # gone, as after a restart, but the socket stays up
+    fc._queue.clear()
+    outcome = await asyncio.wait_for(comfy.await_outcome(prompt_id, timeout=30), timeout=5)
+    assert outcome.error is not None and outcome.error.exception_type == "PromptLost"
 
 
 # --------------------------------------------------------------- front ordering
@@ -350,12 +491,15 @@ async def test_free_posts_flags(fake_comfy):
         await comfy.close()
 
 
-async def test_interrupt_posts_prompt_id(fake_comfy):
+async def test_interrupt_posts_prompt_id_and_drops_it_from_the_queue(fake_comfy):
     fc, base_url = fake_comfy
+    fc._worker.cancel()  # keep it pending: /interrupt alone would leave it to run later
     comfy = ComfyHTTP(base_url)
     try:
-        await comfy.interrupt("some-prompt-id")
-        assert fc.state.interrupted[-1] == "some-prompt-id"
+        prompt_id = await comfy.submit(SAMPLE_GRAPH, job_key="timed-out")
+        await comfy.interrupt(prompt_id)
+        assert fc.state.interrupted[-1] == prompt_id
+        assert fc._queue == []
         await comfy.interrupt()
         assert fc.state.interrupted[-1] == "*"
     finally:

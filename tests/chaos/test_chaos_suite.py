@@ -37,7 +37,7 @@ from PIL import Image
 from comfy_controller.adapters.comfy_http import ComfyHTTP
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.sqlite_store import SQLiteStore
-from comfy_controller.core.policy import BreakerState, CircuitBreaker, GlobalBreaker
+from comfy_controller.core.policy import BreakerState, CircuitBreaker
 from comfy_controller.core.sequence import SequenceRepairPlanner
 from comfy_controller.models import Asset, AssetState, CheckResult, FixProposal, QCVerdict
 from comfy_controller.ports import JudgeUnavailable
@@ -165,7 +165,6 @@ async def test_bulk_chaos_run_every_asset_reaches_one_terminal_state(tmp_path):
     store = SQLiteStore(tmp_path / "chaos.db")
     supervisor = HealthSupervisor(comfy, launch_argv=None, stall_timeout=600.0)
     breaker = CircuitBreaker(now=time.monotonic, failure_threshold=5, cooldown_s=1.0)
-    global_breaker = GlobalBreaker(now=time.monotonic)
     config = RunnerConfig(
         concurrency=8,
         tick_interval_s=2.0,
@@ -181,7 +180,6 @@ async def test_bulk_chaos_run_every_asset_reaches_one_terminal_state(tmp_path):
         notifier=ConsoleNotifier(),
         config=config,
         breaker=breaker,
-        global_breaker=global_breaker,
         seq_planner=SequenceRepairPlanner(),
     )
 
@@ -328,7 +326,6 @@ async def test_zombie_detected_restarts_and_loses_no_asset(tmp_path):
         backoff_base=0.05,
         backoff_cap=0.05,
         gpu_util_fn=lambda: (1.0 if gpu_state["idle"] else 95.0),
-        cpu_util_fn=lambda: (1.0 if gpu_state["idle"] else 95.0),
         launch_argv=None,  # dry-run: no real process to spawn/kill
     )
 

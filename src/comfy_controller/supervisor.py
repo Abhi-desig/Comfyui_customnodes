@@ -8,7 +8,7 @@ is a usable health signal on its own -- this module triangulates three
 independent signals instead:
 
   1. WS `progress`/`executing` traffic  -> the worker is doing real work.
-  2. GPU/CPU utilisation                -> disambiguates "silent because
+  2. GPU utilisation                    -> disambiguates "silent because
      legitimately busy" from "silent because dead".
   3. A `front=True` canary prompt       -> the only signal that can't lie:
      if a trivial prompt that jumps the queue never reaches `executed`,
@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import subprocess
 import time
 import uuid
@@ -32,21 +34,36 @@ from typing import Any
 
 import structlog
 
+from .adapters.comfy_http import ComfyValidationError
 from .models import HealthVerdict
 from .ports import ComfyPort
 
 logger = structlog.get_logger(__name__)
 
-# A minimal API-format graph. Content is irrelevant -- the canary only exists
-# to prove the queue is being consumed, so it must be as cheap as possible.
-_CANARY_GRAPH: dict[str, Any] = {"1": {"class_type": "_supervisor_canary", "inputs": {}}}
+# The cheapest graph real ComfyUI accepts: built-in nodes only, no model, and an
+# output node (ComfyUI rejects a graph without one). PreviewImage writes to temp/,
+# not output/. The canary only exists to prove the queue is being consumed.
+_CANARY_GRAPH: dict[str, Any] = {
+    "1": {"class_type": "EmptyImage", "inputs": {"width": 8, "height": 8, "batch_size": 1, "color": 0}},
+    "2": {"class_type": "PreviewImage", "inputs": {"images": ["1", 0]}},
+}
+
+# A fresh box clones ComfyUI, then waits up to 90 s for the guard node: allow for both.
+_LAUNCH_READY_TIMEOUT_S = 600.0
 
 # WS event types that count as "the worker is alive and doing something".
-_PROGRESS_EVENTS = frozenset({"progress", "executing"})
-# WS event types that resolve a canary (or an ordinary job) one way or another.
-_TERMINAL_EVENTS = frozenset(
-    {"executed", "execution_success", "execution_error", "execution_interrupted"}
-)
+_PROGRESS_EVENTS = frozenset({"progress", "executing", "executed", "execution_success"})
+
+
+def _signal_group(pgid: int, sig: int) -> bool:
+    """Send `sig` to a process group; False once nothing is left in it."""
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 def _nvidia_smi_gpu_util() -> float | None:
@@ -70,8 +87,8 @@ def _nvidia_smi_gpu_util() -> float | None:
 class HealthSupervisor:
     """Implements `SupervisorPort` against a single `ComfyPort` adapter.
 
-    Only depends on the `ComfyPort` protocol -- never on the concrete HTTP
-    adapter -- so it can be driven against `FakeComfy` or any other adapter.
+    Only depends on the `ComfyPort` protocol (plus the adapter's validation
+    error type) so it can be driven against `FakeComfy` or any other adapter.
     """
 
     def __init__(
@@ -82,19 +99,13 @@ class HealthSupervisor:
         canary_timeout: float = 30.0,
         hard_ceiling: float = 2700.0,
         gpu_idle_threshold: float = 10.0,
-        cpu_idle_threshold: float = 5.0,
         gpu_util_fn: Callable[[], float | None] | None = _nvidia_smi_gpu_util,
-        cpu_util_fn: Callable[[], float | None] | None = None,
         hysteresis_n: int = 2,
         backoff_base: float = 10.0,
         backoff_cap: float = 300.0,
-        intensity_max_restarts: int = 5,
+        intensity_max_restarts: int = 3,
         intensity_window: float = 600.0,
-        recycle_every_n_jobs: int = 40,
         launch_argv: Sequence[str] | None = None,
-        cache_none: bool = True,
-        disable_dynamic_vram: bool = True,
-        extra_launch_args: Sequence[str] = (),
         marker_dir: str | Path = ".comfy_supervisor",
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -105,21 +116,16 @@ class HealthSupervisor:
         self.canary_timeout = canary_timeout
         self.hard_ceiling = hard_ceiling
         self.gpu_idle_threshold = gpu_idle_threshold
-        self.cpu_idle_threshold = cpu_idle_threshold
         self.gpu_util_fn = gpu_util_fn
-        self.cpu_util_fn = cpu_util_fn
 
         self.hysteresis_n = hysteresis_n
         self.backoff_base = backoff_base
         self.backoff_cap = backoff_cap
         self.intensity_max_restarts = intensity_max_restarts
         self.intensity_window = intensity_window
-        self.recycle_every_n_jobs = recycle_every_n_jobs
 
+        # ops/launch_comfyui.sh already passes --cache-none and --disable-dynamic-vram.
         self.launch_argv = list(launch_argv) if launch_argv is not None else None
-        self.cache_none = cache_none
-        self.disable_dynamic_vram = disable_dynamic_vram
-        self.extra_launch_args = tuple(extra_launch_args)
         self.marker_dir = Path(marker_dir)
 
         self._clock = clock
@@ -127,11 +133,10 @@ class HealthSupervisor:
 
         self._last_progress_at = clock()
         self._pump_task: asyncio.Task[None] | None = None
-        self._prompt_waiters: dict[str, asyncio.Event] = {}
-        self._prompt_events: dict[str, list[str]] = {}
 
         self._bad_streak = 0
-        self._restart_times: list[float] = []
+        self._restart_times: list[float] = []  # recent restarts only: drives backoff and the ceiling
+        self._restarts_total = 0
         self._held = False
         self._restart_lock = asyncio.Lock()
         self._proc: asyncio.subprocess.Process | None = None
@@ -140,17 +145,24 @@ class HealthSupervisor:
 
     @property
     def held(self) -> bool:
-        """True once the intensity ceiling has been hit. Stays True until
-        `clear_hold()` -- a human decided the underlying problem is fixed."""
+        """True once the intensity ceiling is hit or a relaunch fails. In memory only:
+        it lasts for this run, and a fresh controller process starts clear."""
         return self._held
 
     @property
     def restart_count(self) -> int:
-        return len(self._restart_times)
+        """Every restart this run. Only ever goes up, so a caller comparing two
+        readings never misses one (the windowed list can stay the same size)."""
+        return self._restarts_total
 
-    def clear_hold(self) -> None:
-        self._held = False
-        self._restart_times.clear()
+    async def start(self) -> None:
+        """Launch ComfyUI (when `launch_argv` is set) and wait until it answers.
+
+        The controller is the one owner of the ComfyUI process: it starts it
+        here, restarts it, and stops it in `aclose()`. Nothing else may start
+        one, or a restart would launch a second copy on the same port.
+        """
+        await self._launch_new_process()
 
     async def aclose(self) -> None:
         """Stop the event pump and shut down the ComfyUI process we spawned.
@@ -186,12 +198,13 @@ class HealthSupervisor:
             return HealthVerdict.HEALTHY
 
         gpu = await self._read_gpu_util()
-        cpu = self._read_cpu_util()
-        idle = self._looks_idle(gpu, cpu)
+        # No GPU reading at all: WS has already been silent past stall_timeout,
+        # so run the (harmless) canary rather than wait blindly to hard_ceiling.
+        idle = gpu is None or gpu < self.gpu_idle_threshold
 
         if idle:
-            # SUSPECT -> escalate immediately to the canary, the only signal
-            # that can't be fooled by a wedged-but-200-OK server.
+            # Escalate immediately to the canary, the only signal that can't be
+            # fooled by a wedged-but-200-OK server.
             return await self._canary_verdict()
 
         if silence >= self.hard_ceiling:
@@ -201,23 +214,27 @@ class HealthSupervisor:
 
         return HealthVerdict.BUSY
 
-    def _looks_idle(self, gpu: float | None, cpu: float | None) -> bool:
-        if gpu is not None:
-            return gpu < self.gpu_idle_threshold
-        if cpu is not None:
-            return cpu < self.cpu_idle_threshold
-        # No signal at all: never restart a job making progress, but here we
-        # already know WS has been silent past stall_timeout, so treat
-        # "unknown load" as idle-enough to warrant the (harmless) canary
-        # check rather than waiting blindly up to hard_ceiling with no signal.
-        return True
-
     async def _canary_verdict(self) -> HealthVerdict:
-        reached = await self._run_canary()
-        if reached:
-            self._last_progress_at = self._clock()
-            return HealthVerdict.HEALTHY
-        return HealthVerdict.ZOMBIE
+        job_key = f"supervisor-canary-{uuid.uuid4().hex}"
+        try:
+            prompt_id = await self.comfy.submit(_CANARY_GRAPH, job_key, front=True)
+            # The adapter keeps every outcome, so one that lands before submit() returns is not lost.
+            outcome = await self.comfy.await_outcome(prompt_id, timeout=self.canary_timeout)
+        except ComfyValidationError:
+            # Our graph is wrong, not the worker: a restart cannot fix that, and HEALTHY
+            # would reset the stall clock. BUSY claims nothing and restarts nothing.
+            logger.critical("canary misconfigured", exc_info=True)
+            return HealthVerdict.BUSY
+        except asyncio.TimeoutError:
+            return HealthVerdict.ZOMBIE
+        except Exception:
+            logger.warning("canary_submit_failed", exc_info=True)
+            return HealthVerdict.ZOMBIE
+        if outcome.error is not None and outcome.error.exception_type == "PromptLost":
+            return HealthVerdict.ZOMBIE  # never ran: proves nothing about the worker
+        # Any final outcome, success or a node error, means the worker took it off the queue.
+        self._last_progress_at = self._clock()
+        return HealthVerdict.HEALTHY
 
     # ----------------------------------------------------------------- tick()
 
@@ -236,28 +253,6 @@ class HealthSupervisor:
             self._bad_streak = 0
         return verdict
 
-    # ---------------------------------------------------------------- canary
-
-    async def _run_canary(self) -> bool:
-        job_key = f"supervisor-canary-{uuid.uuid4().hex}"
-        try:
-            prompt_id = await self.comfy.submit(_CANARY_GRAPH, job_key, front=True)
-        except Exception:
-            logger.warning("canary_submit_failed", exc_info=True)
-            return False
-
-        waiter = asyncio.Event()
-        self._prompt_waiters[prompt_id] = waiter
-        try:
-            await asyncio.wait_for(waiter.wait(), timeout=self.canary_timeout)
-        except asyncio.TimeoutError:
-            return False
-        finally:
-            self._prompt_waiters.pop(prompt_id, None)
-
-        events = self._prompt_events.pop(prompt_id, [])
-        return "executed" in events or "execution_success" in events
-
     # ------------------------------------------------------------- WS pump
 
     def _ensure_pump_started(self) -> None:
@@ -267,18 +262,8 @@ class HealthSupervisor:
     async def _pump_events(self) -> None:
         try:
             async for evt in self.comfy.events():
-                etype = evt.get("type")
-                data = evt.get("data", {}) or {}
-                if etype in _PROGRESS_EVENTS:
+                if evt.get("type") in _PROGRESS_EVENTS:
                     self._last_progress_at = self._clock()
-                if etype in _TERMINAL_EVENTS:
-                    if etype in ("executed", "execution_success"):
-                        self._last_progress_at = self._clock()
-                    pid = data.get("prompt_id")
-                    waiter = self._prompt_waiters.get(pid) if pid else None
-                    if waiter is not None:
-                        self._prompt_events.setdefault(pid, []).append(etype)
-                        waiter.set()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -292,21 +277,13 @@ class HealthSupervisor:
         except Exception:
             return False
 
-    # ------------------------------------------------------------ GPU / CPU
+    # ------------------------------------------------------------------ GPU
 
     async def _read_gpu_util(self) -> float | None:
         if self.gpu_util_fn is None:
             return None
         try:
             return await asyncio.to_thread(self.gpu_util_fn)
-        except Exception:
-            return None
-
-    def _read_cpu_util(self) -> float | None:
-        if self.cpu_util_fn is None:
-            return None
-        try:
-            return self.cpu_util_fn()
         except Exception:
             return None
 
@@ -334,8 +311,15 @@ class HealthSupervisor:
             logger.warning("restarting_comfyui", reason=reason, backoff_s=delay)
             await self._sleep(delay)
 
-            await self._do_restart(reason)
+            try:
+                await self._do_restart(reason)
+            except Exception:
+                # No ComfyUI and no way to get one back: hold, like the ceiling, so the run stops.
+                self._held = True
+                logger.critical("comfyui_relaunch_failed", reason=reason, exc_info=True)
+                return False
             self._restart_times.append(self._clock())
+            self._restarts_total += 1
             self._bad_streak = 0
             return True
 
@@ -355,12 +339,18 @@ class HealthSupervisor:
     async def _terminate_current_process(self) -> None:
         if self._proc is None or self._proc.returncode is not None:
             return
-        self._proc.terminate()
-        try:
-            await asyncio.wait_for(self._proc.wait(), timeout=15)
-        except asyncio.TimeoutError:
-            self._proc.kill()
-            await self._proc.wait()
+        # The launcher leads its own process group (start_new_session), ComfyUI
+        # included: signal and wait for the whole group, or ComfyUI outlives the
+        # bash script and still holds the port.
+        pgid = self._proc.pid
+        _signal_group(pgid, signal.SIGTERM)
+        deadline = asyncio.get_running_loop().time() + 15
+        while self._proc.returncode is None or _signal_group(pgid, 0):
+            if asyncio.get_running_loop().time() >= deadline:
+                _signal_group(pgid, signal.SIGKILL)
+                break
+            await asyncio.sleep(0.1)
+        await self._proc.wait()
 
     async def _launch_new_process(self) -> None:
         # Deliberately NOT os.execv(): that replaces this process image and
@@ -371,25 +361,14 @@ class HealthSupervisor:
             # Dry-run / test mode: no real ComfyUI to spawn.
             self._proc = None
             return
-        argv = self._build_launch_argv()
-        self._proc = await asyncio.create_subprocess_exec(*argv)
-
-    def _build_launch_argv(self) -> list[str]:
-        argv = list(self.launch_argv or [])
-        if self.cache_none:
-            argv.append("--cache-none")
-        if self.disable_dynamic_vram:
-            argv.append("--disable-dynamic-vram")
-        argv.extend(self.extra_launch_args)
-        return argv
-
-    # ---------------------------------------------------------------- recycle
-
-    async def maybe_recycle(self, jobs_since_start: int) -> bool:
-        """Proactive restart every N jobs -- insurance against slow leaks
-        that no exception guard catches."""
-        if self.recycle_every_n_jobs <= 0:
-            return False
-        if jobs_since_start <= 0 or jobs_since_start % self.recycle_every_n_jobs != 0:
-            return False
-        return await self.restart(reason=f"proactive_recycle@{jobs_since_start}_jobs")
+        if await self._safe_is_responding():
+            # Something else owns that port; launching would give two copies.
+            raise RuntimeError("a ComfyUI is already running on this port; stop it, the controller must own it")
+        self._proc = await asyncio.create_subprocess_exec(*self.launch_argv, start_new_session=True)
+        deadline = self._clock() + _LAUNCH_READY_TIMEOUT_S
+        while not await self._safe_is_responding():
+            if self._proc.returncode is not None:
+                raise RuntimeError(f"ComfyUI launcher exited with {self._proc.returncode} before answering")
+            if self._clock() >= deadline:
+                raise TimeoutError(f"ComfyUI did not answer within {_LAUNCH_READY_TIMEOUT_S:.0f}s of launch")
+            await self._sleep(1.0)

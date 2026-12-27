@@ -13,6 +13,9 @@ import sys
 import time
 import types
 
+import pytest
+
+from comfy_controller import supervisor as supervisor_module
 from comfy_controller.adapters.comfy_http import ComfyHTTP
 from comfy_controller.models import HealthVerdict
 from comfy_controller.supervisor import HealthSupervisor
@@ -46,13 +49,53 @@ async def test_zombie_is_detected_via_front_running_canary():
         stall_timeout=0.05,
         canary_timeout=0.3,
         gpu_util_fn=lambda: 1.0,  # idle -> escalate straight to canary, not BUSY
-        cpu_util_fn=lambda: 1.0,
         launch_argv=None,
     )
     try:
         await asyncio.sleep(0.1)  # let WS silence exceed stall_timeout
         verdict = await sup.assess()
         assert verdict is HealthVerdict.ZOMBIE
+    finally:
+        await _teardown(fc, client, sup)
+
+
+async def test_quiet_but_healthy_comfyui_passes_the_canary():
+    """The other half of zombie detection (H8): the canary must actually run on a
+    healthy ComfyUI. The old canary used a node type nothing registers, so real
+    ComfyUI rejected it and every quiet, healthy server looked like a zombie."""
+    fc, client = await _make_pair(FakeComfyState())
+    sup = HealthSupervisor(client, stall_timeout=0.05, canary_timeout=2.0, gpu_util_fn=lambda: 1.0, launch_argv=None)
+    try:
+        await asyncio.sleep(0.1)
+        assert await sup.assess() is HealthVerdict.HEALTHY
+        assert fc.state.submitted_count == 1  # the canary was accepted and ran
+    finally:
+        await _teardown(fc, client, sup)
+
+
+async def test_canary_whose_outcome_arrives_before_submit_returns_is_healthy():
+    """M5: the supervisor used to register its own waiter only after submit()
+    returned, so a canary that finished first looked like a zombie."""
+    fc, client = await _make_pair(FakeComfyState(emit_before_response=True))
+    sup = HealthSupervisor(client, stall_timeout=0.05, canary_timeout=1.0, gpu_util_fn=lambda: 1.0, launch_argv=None)
+    try:
+        await asyncio.sleep(0.1)
+        assert await sup.assess() is HealthVerdict.HEALTHY
+    finally:
+        await _teardown(fc, client, sup)
+
+
+async def test_rejected_canary_is_misconfigured_not_zombie(monkeypatch):
+    """M5: a canary graph ComfyUI refuses says nothing about the worker; a
+    restart would not fix it, so it must never count as a zombie."""
+    critical: list[str] = []
+    monkeypatch.setattr(supervisor_module.logger, "critical", lambda event, **_kw: critical.append(event))
+    fc, client = await _make_pair(FakeComfyState(reject_node_errors={"1": {"errors": []}}))
+    sup = HealthSupervisor(client, stall_timeout=0.05, canary_timeout=1.0, gpu_util_fn=lambda: 1.0, launch_argv=None)
+    try:
+        await asyncio.sleep(0.1)
+        assert await sup.assess() is HealthVerdict.BUSY
+        assert critical == ["canary misconfigured"]
     finally:
         await _teardown(fc, client, sup)
 
@@ -69,8 +112,7 @@ async def test_slow_job_stays_healthy_or_busy_and_is_never_restarted():
         stall_timeout=0.08,
         canary_timeout=0.2,
         hysteresis_n=1,
-        gpu_util_fn=lambda: 95.0,  # pegged: any silence reads as BUSY, never SUSPECT
-        cpu_util_fn=lambda: 95.0,
+        gpu_util_fn=lambda: 95.0,  # pegged: any silence reads as BUSY, never the canary
         launch_argv=None,
     )
     restart_calls: list[str] = []
@@ -82,7 +124,7 @@ async def test_slow_job_stays_healthy_or_busy_and_is_never_restarted():
 
     sup.restart = spy_restart  # type: ignore[method-assign]
     try:
-        await client.submit({}, "slow-job", front=False)
+        await client.submit({"9": {"class_type": "SaveImage", "inputs": {}}}, "slow-job", front=False)
         verdicts = []
         deadline = time.monotonic() + 0.6
         while time.monotonic() < deadline:
@@ -102,7 +144,6 @@ async def test_hysteresis_requires_two_consecutive_bad_assessments():
         canary_timeout=0.2,
         hysteresis_n=2,
         gpu_util_fn=lambda: 1.0,
-        cpu_util_fn=lambda: 1.0,
         launch_argv=None,
     )
     try:
@@ -169,20 +210,83 @@ async def test_intensity_ceiling_holds_and_stops_restarting(tmp_path):
         await _teardown(fc, client, sup)
 
 
-async def test_maybe_recycle_fires_every_n_jobs(tmp_path):
+async def test_restart_count_never_goes_down(tmp_path):
+    """M6: the old count was the size of the 10-minute window, so a restart
+    could leave it unchanged and the runner missed it (no alert)."""
+    async def fake_sleep(_d: float) -> None:
+        return None
+
+    now = [0.0]
+    fc, client = await _make_pair()
+    sup = HealthSupervisor(client, launch_argv=None, sleep=fake_sleep, clock=lambda: now[0],
+                           intensity_window=600.0, marker_dir=tmp_path)
+    try:
+        assert await sup.restart("a") is True
+        now[0] = 700.0  # the first restart has left the window
+        assert await sup.restart("b") is True
+        assert sup.restart_count == 2
+    finally:
+        await _teardown(fc, client, sup)
+
+
+async def test_failed_relaunch_holds_instead_of_raising(tmp_path):
+    """M7: a relaunch that raises used to escape restart() and leave nobody
+    owning ComfyUI; it must hold, like the intensity ceiling."""
     async def fake_sleep(_d: float) -> None:
         return None
 
     fc, client = await _make_pair()
-    sup = HealthSupervisor(
-        client, launch_argv=None, sleep=fake_sleep, recycle_every_n_jobs=40, marker_dir=tmp_path
-    )
+    sup = HealthSupervisor(client, launch_argv=["/nonexistent"], sleep=fake_sleep, marker_dir=tmp_path)
     try:
-        assert await sup.maybe_recycle(39) is False
-        assert await sup.maybe_recycle(40) is True
-        assert sup.restart_count == 1
+        assert await sup.restart("x") is False
+        assert sup.held is True
     finally:
         await _teardown(fc, client, sup)
+
+
+async def test_start_refuses_when_another_comfyui_already_answers(tmp_path):
+    """Review: readiness accepted any ComfyUI on the port, so a stray copy
+    looked like ours while our launch failed to bind behind it."""
+    fc, client = await _make_pair()  # FakeComfy is answering before any launch
+    sup = HealthSupervisor(client, launch_argv=[sys.executable, "-c", "pass"], marker_dir=tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="already running"):
+            await sup.start()
+        assert sup._proc is None  # nothing launched
+    finally:
+        await _teardown(fc, client, sup)
+
+
+class _NothingAnswers:
+    async def is_responding(self) -> bool:
+        return False
+
+
+async def test_start_fails_when_the_launcher_exits_before_comfyui_answers(tmp_path):
+    sup = HealthSupervisor(_NothingAnswers(), launch_argv=[sys.executable, "-c", "raise SystemExit(1)"],  # type: ignore[arg-type]
+                           marker_dir=tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="exited with 1"):
+            await asyncio.wait_for(sup.start(), timeout=10)
+    finally:
+        await sup.aclose()
+
+
+async def test_start_gives_up_at_the_launch_deadline(tmp_path):
+    now = [0.0]
+
+    async def jump_past_deadline(_d: float) -> None:
+        now[0] += supervisor_module._LAUNCH_READY_TIMEOUT_S + 1
+
+    sup = HealthSupervisor(_NothingAnswers(), launch_argv=[sys.executable, "-c", "import time; time.sleep(60)"],  # type: ignore[arg-type]
+                           clock=lambda: now[0], sleep=jump_past_deadline, marker_dir=tmp_path)
+    try:
+        with pytest.raises(TimeoutError, match="did not answer"):
+            await sup.start()
+        assert sup._proc is not None and sup._proc.returncode is None  # left for aclose() to stop
+    finally:
+        await sup.aclose()
+    assert sup._proc.returncode is not None
 
 
 # -------------------------------------------------------------------- guard node

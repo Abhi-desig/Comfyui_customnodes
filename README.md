@@ -74,16 +74,14 @@ stopped.
   Independent of all of the above:
 ┌──────────────────────────────────────────────────────────────────────┐
 │  Dead-man's switch (ops/deadman.sh + deploy/comfy-deadman*)           │
-│  Layer 1: shutdown -h +N, armed at boot, before anything else starts, │
-│           with fallbacks (at / detached sleep+poweroff) if that fails │
-│           to arm, and an OnFailure= alert unit if even those do.      │
+│  Layer 1: 11 h after boot, terminate via the provider API (a systemd  │
+│           OnBootSec timer; ops/pod_entrypoint.sh on a RunPod pod).    │
 │  Layer 2: systemd timer checks a controller heartbeat file; stale ->  │
 │           terminate via provider API (pluggable), else local shutdown │
 │           + an escalation ladder if THAT fails too.                   │
-│  Layer 2.5: comfy-controller.service's ExecStopPost calls the SAME    │
-│           termination path proactively on a clean batch finish, so    │
-│           a successful run doesn't have to wait for the heartbeat to  │
-│           go stale (or for layer 1) before the box stops billing.     │
+│  Layer 2.5: ops/on_controller_stop.sh calls the SAME termination path │
+│           when the controller exits 0 (finished) or 3 (halted) --     │
+│           never on a stop/restart or a crash.                         │
 │  Layer 3: in-process budget counters -- defense in depth ONLY.        │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -94,30 +92,37 @@ stopped.
 # 1. Install
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 
-# 2. Configure (copy and fill in -- see "Config / env vars" below). One
-#    shared template, copied per-unit since each systemd unit's
-#    EnvironmentFile= only needs the variables relevant to it, but there's
-#    no harm in each copy carrying all of them.
-mkdir -p /etc/comfy-controller
-for f in comfyui controller deadman sync; do
-    cp ops/env.example "/etc/comfy-controller/${f}.env"
-done
-$EDITOR /etc/comfy-controller/*.env
+# 2. Configure. Two root-only env files: the provider key lives ONLY in
+#    deadman.env; everything else (and every path, under one name) in comfy.env.
+sudo mkdir -p /etc/comfy-controller
+sudo install -m 0600 -o root -g root ops/env/comfy.env.example /etc/comfy-controller/comfy.env
+sudo install -m 0600 -o root -g root ops/env/deadman.env.example /etc/comfy-controller/deadman.env
+sudo cp config/controller.example.yaml /etc/comfy-controller/controller.yaml
+sudo cp your-manifest.yaml /etc/comfy-controller/manifest.yaml
+sudoedit /etc/comfy-controller/comfy.env /etc/comfy-controller/deadman.env /etc/comfy-controller/controller.yaml
 
-# 3. Arm the dead-man's switch FIRST, before anything else runs
-sudo systemctl enable --now comfy-deadman-boot.service
-sudo systemctl enable --now comfy-deadman.timer
-ops/deadman.sh status   # confirm both layers actually armed -- see docs/runbook.md §6
-# (comfy-deadman-alert.service does not need to be separately enabled --
-# it's only ever invoked as comfy-deadman-boot.service's OnFailure= target)
+# 3. Check the box before you trust it with a night. The controller starts
+#    ComfyUI itself during a run, so for preflight start it by hand, then stop it.
+sudo -u comfy bash -c 'set -a; . /etc/comfy-controller/comfy.env; exec ops/launch_comfyui.sh' &
+until curl -sf http://127.0.0.1:8188/system_stats >/dev/null; do sleep 2; done   # clone + guard check: up to minutes
+comfyctl preflight --config /etc/comfy-controller/controller.yaml --manifest /etc/comfy-controller/manifest.yaml
+kill %1
 
-# 4. Start outputs streaming off-box
-sudo systemctl enable --now comfy-outputs-sync.service
+# 4. Arm the 11 h ceiling. It counts from BOOT: on a box that has already
+#    been up longer than 11 h it fires at once -- start from a fresh box.
+sudo systemctl enable --now comfy-deadman-ceiling.timer
 
-# 5. Start ComfyUI + the controller
-sudo systemctl enable --now comfy-controller.service
+# 5. Start outputs streaming off-box, then the controller (it starts ComfyUI
+#    itself, and starting it also arms the heartbeat check, so a slow install
+#    before this step can't trip the switch)
+sudo systemctl enable --now comfy-outputs-sync.service comfy-controller.service
+ops/deadman.sh status   # both layers armed? -- see docs/runbook.md §6
 journalctl -u comfy-controller.service -f
 ```
+
+On a RunPod pod (no systemd), set the template's start command to
+`bash /opt/comfy-controller/ops/pod_entrypoint.sh` instead of steps 4–5: it
+arms both layers itself and runs the controller.
 
 ## Will it finish? `comfyctl plan`
 
@@ -125,28 +130,28 @@ Before committing a night of rented GPU time to a manifest, ask the one
 question that matters:
 
 ```bash
-comfyctl plan --config /etc/comfy-controller/controller.env.yaml manifest.yaml \
+comfyctl plan --config /etc/comfy-controller/controller.yaml manifest.yaml \
     --deadline 07:00 --gpu-hourly-rate 2.50
 ```
 
 It estimates wall-clock time, judge spend, and GPU cost from the batch's own
-`run_log` history (median *and* p90 per-job duration, the observed QC-retry
-rate, and any observed prefilter short-circuit rate -- see `config/rubric.yaml`
-and `adapters/prefilter.py`), then prints a verdict against `--deadline HH:MM`
-(or `--hours N`): **fits comfortably**, **tight** (the median estimate clears
-it, the p90 tail doesn't), or **will not finish** -- with the concrete
-concurrency/asset-count/deadline changes that would fix it, not a bare "no".
+`run_log` history (p50 *and* p90 per-job duration and the observed QC-retry
+rate), then prints a verdict against `--deadline HH:MM` (or `--hours N`):
+**fits comfortably**, **tight** (the p50 estimate clears it, the p90 tail
+doesn't), or **will not finish**. Wall time is the serial sum of job times:
+one ComfyUI runs one job at a time, so `concurrency` does not shorten it.
+Judge spend uses assumed per-call token counts (`plan` never calls the API).
 
 A workflow with no track record yet has no duration to measure, so `plan`
-refuses to guess one -- pass `--assume-seconds` explicitly, and the output
-says plainly which source (`history` vs `assumed`) backed each number, along
-with the sample size behind it. `--json` gives the same numbers for
+refuses to guess one -- pass `--assume-seconds` explicitly. Each workflow line
+shows the sample size behind it, and thin history (under 5 jobs) gets a
+warning. `--json` gives the same numbers for
 scripting, and the process exits non-zero exactly when the verdict is "will
 not finish", so it can gate an automated overnight start:
 
 ```bash
 comfyctl plan --config ... manifest.yaml --deadline 07:00 --gpu-hourly-rate 2.50 \
-    && ops/launch_comfyui.sh && comfyctl run --config ... manifest.yaml
+    && sudo systemctl start comfy-controller.service
 ```
 
 ## Runbook
@@ -159,17 +164,19 @@ dead-man's switch.
 ## Config / env vars
 
 Every environment variable the `ops/*.sh` scripts and `deploy/*.service`
-units read is documented in one place: **[ops/env.example](ops/env.example)**.
+units read is documented in two templates: **[ops/env/comfy.env.example](ops/env/comfy.env.example)**
+and **[ops/env/deadman.env.example](ops/env/deadman.env.example)** (the provider key only).
 Highlights:
 
 | Variable | Purpose |
 |---|---|
 | `COMFYUI_COMMIT` | Pinned ComfyUI git SHA. No default — the launch script refuses to start without it. |
-| `COMFY_OUTPUT_DIR` | THE single authoritative output path — passed to ComfyUI via `--output-directory` and defaulted-into by `sync_outputs.sh`'s `SYNC_SRC`. Set `COMFYCTL_COMFY_OUTPUT_DIR` to the same value for the controller side. |
+| `COMFYCTL_COMFY_OUTPUT_DIR` | The one output path: the controller reads it, `launch_comfyui.sh` passes it to ComfyUI as `--output-directory`, and `sync_outputs.sh` syncs it. |
+| `COMFYCTL_HEARTBEAT_FILE` | The one heartbeat path: the controller writes it, the dead-man's switch reads it. |
 | `COMFYUI_HOST` / `COMFYUI_ALLOW_NONLOOPBACK_HOST` | ComfyUI's bind address (default `127.0.0.1` — it has no auth of its own) and the loud, explicit opt-in required to bind wider. |
-| `DEADMAN_HARD_CEILING_MIN` | Layer 1's fixed shutdown ceiling from boot (default 660min / 11h). |
+| `DEADMAN_HARD_CEILING_MIN` | Layer 1: terminate this long after boot (default 660min / 11h; keep equal to the ceiling timer's `OnBootSec`). |
 | `DEADMAN_HEARTBEAT_STALE_MIN` | Layer 2's staleness threshold (default 20min). |
-| `DEADMAN_PROVIDER` | `runpod` \| `lambda` \| `vast` \| `none` — which cloud API layer 2 calls to terminate the instance. |
+| `DEADMAN_PROVIDER` | `runpod` \| `lambda` \| `none` — which cloud API layer 2 calls to terminate the instance. |
 | `SYNC_BACKEND` / `SYNC_DEST` | `rclone` or `s3`, and the remote destination outputs stream to. |
 | `SYNC_LOCK_FILE` | Off-box sync's lock file — under the service user's own state dir, not `/tmp`. |
 
@@ -189,58 +196,13 @@ Being honest about these matters more than sounding finished:
   commit is pinned (`COMFYUI_COMMIT`) specifically so moving forward is a
   deliberate, re-validated decision rather than an accidental one. Re-check
   both issues before ever bumping the pin.
-- **The dead-man's switch's provider-termination calls are unfilled
-  skeletons.** `ops/deadman.sh`'s `runpod_terminate` / `lambda_terminate` /
-  `vast_terminate` read the right environment variables and log clearly
-  when they're not configured, but the actual API calls are left as
-  `TODO`s rather than guessed endpoints — a wrong guess against a
-  bill-generating API is worse than an honest gap. Until an operator fills
-  these in, termination falls through to a local `shutdown -h now` (with an
-  escalation ladder — `systemctl poweroff --force --force`, then
-  `echo o > /proc/sysrq-trigger` — if even that fails or is absent, e.g. on
-  a systemd-less container), which is **not guaranteed to stop billing on
-  every provider** (it halts the OS; it does not necessarily
-  release/deallocate the rented resource). Confirming the instance is
-  actually gone is still a manual provider-console check until these are
-  filled in — see docs/runbook.md sect 7.
-- **`comfy-controller.service`'s `ExecStart` is a placeholder.**
-  `src/comfy_controller/cli.py` was being written concurrently with this
-  ops layer and did not exist yet when `deploy/comfy-controller.service`
-  was written. Confirm the real entrypoint/subcommand before relying on
-  that unit. (Its `ExecStopPost`, by contrast, is fully wired — see below.)
-- **`deploy/comfyui.service` is standalone-mode only.** In the primary
-  deployment mode, `HealthSupervisor` spawns and owns the ComfyUI process
-  directly (it needs that process handle for its canary/restart logic) —
-  systemd managing ComfyUI at the same time would fight the supervisor's
-  own restart discipline. See that unit file's header comment for when it
-  does and doesn't apply.
-- **The heartbeat contract is a contract, not (yet) a wired connection.**
-  Layer 2 of the dead-man's switch expects the controller to touch
-  `DEADMAN_HEARTBEAT_FILE` once per control-loop iteration, more often
-  than `DEADMAN_HEARTBEAT_STALE_MIN` (`src/comfy_controller/runner.py`,
-  also written concurrently with this ops layer; see `ops/deadman.sh`'s own
-  comment above `DEADMAN_HEARTBEAT_FILE` for the exact contract, and
-  docs/runbook.md's "Heartbeat contract" section). Until that's wired up,
-  the heartbeat file never gets created and layer 2 will always see it as
-  stale — by design this fails *safe* (it terminates rather than idling
-  forever), but it means layer 2 fires on every run that reaches it, not
-  just on a genuine hang. **This matters less than it used to**:
-  `comfy-controller.service`'s `ExecStopPost` (`ops/on_controller_stop.sh`)
-  now terminates the instance proactively the instant the controller exits
-  cleanly (batch actually finished), independent of the heartbeat — so the
-  still-unwired heartbeat mainly affects detecting a *hang*, not a normal
-  successful run.
-- **Layer 1's `OnFailure=` alert has no pager/email behind it.**
-  `deploy/comfy-deadman-alert.service` fires `wall(1)` and a `daemon.crit`
-  journal entry if boot-time arming (including both of its non-logind
-  fallbacks) fails outright, but that only reaches someone who is watching
-  an attached terminal or shipping the journal somewhere. It is not a
-  substitute for actually checking `ops/deadman.sh status` before walking
-  away from the box — see docs/runbook.md sect 6.
-- **No shellcheck/CI wiring for the `ops/` scripts.** They were verified
-  manually with `shellcheck` (0 warnings as of this writing, across every
-  script in `ops/`) and by hand-running each script's logic end-to-end
-  during development — including reproducing the auditor's
-  unwritable-log-file scenario against `ops/deadman.sh` to confirm
-  `shutdown` is now actually reached — but nothing in this repo's test
-  suite (`tests/`) currently exercises them automatically on every change.
+- **The systemd units and the RunPod start script are tested in pieces, not
+  on a real box yet.** The scripts run for real in `tests/` with `curl` and
+  `shutdown` stubbed, and CI lints the units with `systemd-analyze verify`,
+  but nobody has yet watched a real VM tear itself down or a throwaway RunPod
+  pod delete itself with its injected key. Do that once before trusting a
+  night to it, and check the provider console the first morning
+  (docs/runbook.md sect 7).
+- **Slack alerts from the dead-man's switch need `SLACK_WEBHOOK_URL`.**
+  Without it the switch only logs to `/var/log/comfy-controller/deadman.log`
+  and the journal; check `ops/deadman.sh status` before walking away.

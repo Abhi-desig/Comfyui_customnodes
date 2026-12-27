@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 
+from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.sqlite_store import SQLiteStore
 from comfy_controller.adapters.comfy_http import ComfyHTTP
 from comfy_controller.core.policy import CircuitBreaker
@@ -23,8 +26,10 @@ from comfy_controller.models import (
     Asset,
     AssetKind,
     AssetState,
+    ErrorClass,
     ExecutionError,
     FixProposal,
+    HealthVerdict,
     JobOutcome,
 )
 from comfy_controller.runner import BatchRunner, BudgetLimits, RunnerConfig, read_all_records
@@ -167,6 +172,88 @@ async def test_missing_file_permanent_immediately(tmp_path):
         rec = next(r for r in records if r.asset.id == "a0")
         assert rec.attempt == 1  # no retry at all
     finally:
+        await store.close()
+        await _teardown_comfy(fc, comfy)
+
+
+# ---------------------------------------------------- rejected graph -> permanent
+
+
+async def test_graph_rejected_by_comfyui_is_permanent_with_no_retry(tmp_path):
+    """M1: ComfyUI's HTTP 400 for an unknown node type used to surface as an
+    UNKNOWN error and burn a retry on a graph that can never run."""
+    wf = tmp_path / "bad.json"
+    wf.write_text(json.dumps({
+        "1": {"class_type": "NoSuchNode", "inputs": {}},
+        "9": {"class_type": "SaveImage", "inputs": {}},
+    }))
+    fc, comfy = await _make_comfy_pair()
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=str(wf))]), timeout=30.0)
+        rec = read_all_records(store)[0]
+        assert rec.state is AssetState.PERMANENT_ERROR
+        assert rec.attempt == 1
+    finally:
+        await store.close()
+        await _teardown_comfy(fc, comfy)
+
+
+# ------------------------------------------------- reconcile keeps the error
+
+
+async def test_reconciled_oom_keeps_its_exception_type(tmp_path):
+    """L-d: the runner's own history parser hard-coded the error, so an OOM
+    found at startup reconciliation was classified UNKNOWN, not TEMPORARY."""
+    wf = _workflow_json(tmp_path)
+    fc, comfy = await _make_comfy_pair(FakeComfyState(fault=Fault.OOM))
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db")
+    try:
+        await store.load_batch([Asset(id="a0", workflow=wf)])
+        rec = await store.claim_next(job_key_fn=runner._job_key_fn)
+        prompt_id = await comfy.submit(json.loads(Path(wf).read_text()), rec.job_key)
+        await comfy.await_outcome(prompt_id, timeout=5)  # it ran and OOMed; the controller then "crashed"
+        await store.record_submission("a0", prompt_id)
+
+        await runner._reconcile_startup()
+
+        error = read_all_records(store)[0].last_error
+        assert error.exception_type == "torch.cuda.OutOfMemoryError"
+        assert runner.classifier.classify(error) is ErrorClass.TEMPORARY
+    finally:
+        await store.close()
+        await _teardown_comfy(fc, comfy)
+
+
+# ------------------------------------------------------ one owner of ComfyUI
+
+
+async def test_run_launches_comfyui_first_and_aclose_stops_its_whole_process_group(tmp_path):
+    """X1: with launch_argv set, the controller starts ComfyUI itself before
+    any work, and aclose() stops ComfyUI too, not just the bash launcher in
+    front of it (here `sleep` stands in for ComfyUI behind `sh`)."""
+    fc, comfy = await _make_comfy_pair()
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    sup = runner.supervisor
+    real_is_responding = comfy.is_responding
+
+    async def answers_once_launched() -> bool:  # nothing on the port until we launch
+        return sup._proc is not None and await real_is_responding()
+
+    comfy.is_responding = answers_once_launched  # type: ignore[method-assign]
+    pidfile = tmp_path / "comfyui.pid"
+    sup.launch_argv = ["sh", "-c", f"sleep 60 & echo $! > '{pidfile}'; wait"]
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path))]), timeout=20.0)
+        proc = sup._proc
+        assert proc is not None and proc.returncode is None  # launched by run(), still ours
+        comfyui_pid = int(pidfile.read_text())
+        await sup.aclose()
+        assert proc.returncode is not None
+        with pytest.raises(ProcessLookupError):
+            os.kill(comfyui_pid, 0)
+    finally:
+        await sup.aclose()
         await store.close()
         await _teardown_comfy(fc, comfy)
 
@@ -327,9 +414,6 @@ class _ScriptedComfy:
         graph = self._pending.pop(prompt_id, {})
         return self._decide(prompt_id, graph)
 
-    async def queue_depth(self) -> tuple[int, int]:
-        return (0, 0)
-
     async def history(self, prompt_id: str):
         return None
 
@@ -341,6 +425,31 @@ class _ScriptedComfy:
 
     async def interrupt(self, prompt_id: str | None = None) -> None:
         return None
+
+
+async def test_sequence_frame_that_times_out_once_is_stopped_retried_and_saved(tmp_path):
+    """M3: the sequence path let the wait timeout escape, which parked the
+    whole sequence. It now retries the frame, after stopping the stale job."""
+    interrupted: list[str | None] = []
+
+    class _FrameTwoTimesOut(_ScriptedComfy):
+        async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+            if prompt_id == "p2":
+                raise asyncio.TimeoutError
+            return await super().await_outcome(prompt_id, timeout)
+
+        async def interrupt(self, prompt_id: str | None = None) -> None:
+            interrupted.append(prompt_id)
+
+    comfy = _FrameTwoTimesOut(lambda pid, _g: JobOutcome(prompt_id=pid, succeeded=True, output_paths=[f"{pid}.png"]))
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=3)
+    try:
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert read_all_records(store)[0].state is AssetState.SAVED
+        assert interrupted == ["p2"]
+    finally:
+        await store.close()
 
 
 async def test_breaker_opens_on_one_partition_other_partitions_keep_running(tmp_path):
@@ -411,6 +520,159 @@ async def test_claim_next_uses_deterministic_job_key_fn(tmp_path):
 
 
 # ---------------------------------------------------------------- heartbeat
+
+
+@pytest.mark.parametrize(("verdict", "touched"), [("busy", True), ("healthy", True), ("zombie", False)])
+async def test_supervisor_loop_touches_heartbeat_only_for_a_live_comfyui(tmp_path, verdict, touched):
+    """H7 through the real loop: a busy/healthy tick vouches for the run, a
+    zombie tick never does (that run must be allowed to go stale)."""
+    from comfy_controller.adapters.console_notifier import ConsoleNotifier
+    from comfy_controller.models import HealthVerdict
+
+    class _Sup:
+        restart_count = 0
+        held = False
+
+        async def tick(self):
+            return HealthVerdict(verdict)
+
+    hb = tmp_path / "heartbeat"
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=_Sup(), notifier=ConsoleNotifier(),  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=hb, heartbeat_interval_s=0.0, tick_interval_s=0.02),
+    )
+    runner._last_progress_at = runner._clock()
+    loop = asyncio.create_task(runner._supervisor_loop())
+    await asyncio.sleep(0.2)
+    runner._stop_event.set()
+    await loop
+    assert hb.exists() is touched
+
+
+class _Alerts:
+    def __init__(self) -> None:
+        self.titles: list[str] = []
+
+    async def alert(self, title: str, detail: str) -> None:
+        self.titles.append(title)
+
+
+async def test_failed_relaunch_stops_the_run_with_an_alert(tmp_path):
+    """M7: ComfyUI is down and its relaunch fails -- the supervisor holds and
+    the run stops with an alert, instead of looping on a dead restart."""
+    class _DeadComfy(_ScriptedComfy):
+        async def is_responding(self) -> bool:
+            return False
+
+    async def no_sleep(_d: float) -> None:
+        return None
+
+    sup = HealthSupervisor(_DeadComfy(lambda *_: None), launch_argv=["/nonexistent"], hysteresis_n=1,
+                           sleep=no_sleep, marker_dir=tmp_path)
+    alerts = _Alerts()
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=sup, notifier=alerts,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=None, tick_interval_s=0.01),
+    )
+    await asyncio.wait_for(runner._supervisor_loop(), timeout=5.0)
+    await sup.aclose()
+    assert sup.held and runner._stop_event.is_set()
+    assert alerts.titles == ["ComfyUI supervisor holding"]
+
+
+async def test_comfyui_that_does_not_start_halts_the_run_with_an_alert(tmp_path):
+    """Review: a failed start raised out of run() (exit 1), so systemd retried
+    it all night with no alert. It is now an alerted halt (exit 3)."""
+    class _DeadComfy(_ScriptedComfy):
+        async def is_responding(self) -> bool:
+            return False
+
+    sup = HealthSupervisor(_DeadComfy(lambda *_: None), launch_argv=[sys.executable, "-c", "raise SystemExit(1)"])
+    alerts = _Alerts()
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=sup, notifier=alerts,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=None),
+    )
+    assert await asyncio.wait_for(runner.run(), timeout=10.0) is False
+    assert alerts.titles == ["ComfyUI did not start"]
+
+
+async def test_hold_ends_a_wait_in_progress_and_hands_the_claim_back(tmp_path):
+    """Review: a worker inside await_outcome used to sit out the full timeout
+    after a hold, long enough for the heartbeat to go stale and the dead-man's
+    switch to kill the box before the final sync."""
+    class _Hung(_ScriptedComfy):
+        async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+            await asyncio.sleep(timeout)  # ComfyUI is dead: nothing ever arrives
+            raise asyncio.TimeoutError
+
+    class _HoldsAtOnce:
+        restart_count = 0
+        held = False
+
+        async def tick(self):
+            self.held = True  # as after a failed relaunch
+            return HealthVerdict.DEAD
+
+    store = SQLiteStore(tmp_path / "s.db")
+    runner = BatchRunner(
+        comfy=_Hung(lambda *_: None), store=store, judge=FakeJudge(), supervisor=_HoldsAtOnce(),
+        notifier=ConsoleNotifier(),
+        config=RunnerConfig(heartbeat_file=None, tick_interval_s=0.05, await_outcome_timeout_s=30.0, concurrency=1),
+    )
+    try:
+        t0 = time.monotonic()
+        assert await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path))]), 10) is False
+        assert time.monotonic() - t0 < 5.0
+        assert read_all_records(store)[0].state is AssetState.RETRY_WAIT
+    finally:
+        await store.close()
+
+
+async def test_supervisor_task_crash_alerts_and_stops_the_run():
+    """M7: an exception outside tick() used to end the supervisor task
+    silently while the workers carried on unwatched."""
+    class _Sup:
+        restart_count = 0
+
+        async def tick(self):
+            return None
+
+        @property
+        def held(self) -> bool:
+            raise RuntimeError("boom")
+
+    alerts = _Alerts()
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=_Sup(), notifier=alerts,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=None, tick_interval_s=0.01),
+    )
+    await asyncio.wait_for(runner._supervisor_loop(), timeout=5.0)
+    assert runner._stop_event.is_set()
+    assert alerts.titles == ["Supervisor crashed"]
+
+
+async def test_supervisor_keeps_heartbeat_fresh_during_one_long_job_but_not_forever(tmp_path):
+    """H7: every worker waits on one 25-minute job, so no worker checkpoint
+    fires, and a 20-minute stale limit used to kill this healthy run. The
+    supervisor now touches the heartbeat -- but only within one job timeout
+    (+10 min) of the last worker checkpoint, so a stuck run still goes stale."""
+    now = [0.0]
+    hb = tmp_path / "heartbeat"
+    runner = BatchRunner(
+        comfy=None, store=None, judge=None, supervisor=None, notifier=None,  # type: ignore[arg-type]
+        config=RunnerConfig(heartbeat_file=hb, heartbeat_interval_s=0.0, await_outcome_timeout_s=1800.0),
+        clock=lambda: now[0],
+    )
+    await runner._maybe_touch_heartbeat()  # a worker claims the job at t=0
+    hb.unlink()
+    now[0] = 25 * 60.0
+    await runner._maybe_touch_heartbeat(from_worker=False)
+    assert hb.exists()  # 25 min into one healthy job: still vouched for
+    hb.unlink()
+    now[0] = 1800.0 + 600 + 1
+    await runner._maybe_touch_heartbeat(from_worker=False)
+    assert not hb.exists()  # past the job timeout: the worker is stuck, let it go stale
 
 
 async def test_heartbeat_written_during_run_and_frozen_after_it_stops(tmp_path):

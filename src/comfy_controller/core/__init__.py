@@ -11,7 +11,6 @@ from .policy import (
     CircuitBreaker,
     ErrorClassifier,
     DEFAULT_CLASSIFIER,
-    GlobalBreaker,
     RetryDecision,
     RetryPolicy,
 )
@@ -30,7 +29,6 @@ __all__ = [
     "CircuitBreaker",
     "ErrorClassifier",
     "DEFAULT_CLASSIFIER",
-    "GlobalBreaker",
     "RetryDecision",
     "RetryPolicy",
     "DEFAULT_MAX_RETRIES",

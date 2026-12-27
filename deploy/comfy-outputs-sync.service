@@ -12,22 +12,23 @@
 Description=Stream ComfyUI outputs off-box as they are produced
 After=network-online.target
 Wants=network-online.target
+# Starts before the controller and, at shutdown, stops after it (L-e).
+Before=comfy-controller.service
 StartLimitIntervalSec=600
 StartLimitBurst=5
 
 [Service]
 Type=simple
-# TODO(operator): set these to match your deployment layout.
 User=comfy
 WorkingDirectory=/opt/comfy-controller
-EnvironmentFile=-/etc/comfy-controller/sync.env
+EnvironmentFile=/etc/comfy-controller/comfy.env
+LogsDirectory=comfy-controller
 ExecStart=/opt/comfy-controller/ops/sync_outputs.sh
-# Final flush on stop, best-effort, before the watch loop's own ExecStart
-# process is sent SIGTERM.
+# Final flush on stop, best-effort; --once waits for a pass already running.
 ExecStopPost=-/opt/comfy-controller/ops/sync_outputs.sh --once
 Restart=on-failure
 RestartSec=15
-TimeoutStopSec=30
+TimeoutStopSec=10min
 
 [Install]
 WantedBy=multi-user.target

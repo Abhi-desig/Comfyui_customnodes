@@ -1,62 +1,58 @@
 #!/usr/bin/env bash
 # ops/on_controller_stop.sh
 #
-# ExecStopPost= hook for deploy/comfy-controller.service. Closes the gap the
-# audit found: previously there was NO path from "batch finished" to
-# "instance stopped" -- a run finishing at 03:00 sat idle (and billing)
-# until layer 1's `shutdown -h +660` fired around 09:00, roughly 6 idle
-# H100-hours per successful run.
+# The ONE place that decides whether a stopped controller means "tear the box
+# down". Called as ExecStopPost= by deploy/comfy-controller.service (as root:
+# the unit uses the `+` prefix, since shutdown and the provider key need it),
+# and by ops/pod_entrypoint.sh on hosts without systemd.
 #
-# systemd sets $SERVICE_RESULT (and $EXIT_CODE / $EXIT_STATUS) for
-# ExecStopPost= commands (systemd >= 232 -- see systemd.exec(5) and
-# systemd.service(5) "Command lines" section). We only act on a genuinely
-# CLEAN stop:
+# Tear down only when the controller itself exited on purpose:
+#   exit 0 -- every asset reached a final state (batch finished)
+#   exit 3 -- the run halted early (budget, restart limit); the controller
+#             already sent the alert and nobody is awake to resume it
+# Everything else is left running, on purpose:
+#   143 / killed by a signal -- `systemctl stop|restart`, an operator, a
+#             deploy. systemd calls a SIGTERM death "success", so checking
+#             SERVICE_RESULT alone deleted the pod on a plain restart (H2).
+#   any other non-zero -- a crash Restart=on-failure may recover from; the
+#             dead-man's switch (stale heartbeat, 11 h ceiling) is the
+#             backstop if it doesn't.
 #
-#   - SERVICE_RESULT=success means the ExecStart process exited 0 and
-#     systemd is NOT going to restart it (Restart=on-failure only restarts
-#     on a *failure* exit) -- i.e. the batch actually finished.
-#   - Anything else (a crash, a signal, a failure that Restart=on-failure
-#     may bring back up, or the StartLimitBurst ceiling being hit) is
-#     deliberately left alone here. Terminating the instance from this hook
-#     on every failed attempt would fight systemd's own restart discipline
-#     and could stop the box mid-restart-loop instead of letting it
-#     recover; that path is what Restart=on-failure, layer 2 (stale
-#     heartbeat, once wired -- see ops/deadman.sh's heartbeat-contract
-#     comment) and layer 1 (fixed boot ceiling) exist to catch.
-#
-# Safe to re-run / idempotent: a final sync is always harmless, and
-# ops/deadman.sh terminate (-> terminate_instance()) is itself safe to call
-# more than once.
-#
-# NOTE on visibility: this script does NOT swallow ops/deadman.sh's exit
-# status. If termination genuinely fails (see terminate_instance()'s
-# escalation ladder), this script -- and therefore ExecStopPost, and
-# therefore comfy-controller.service itself -- exits non-zero, so the unit
-# shows `failed` even though the batch it ran succeeded. That's
-# intentional: a stopped box vs. a weekend of billing is exactly the
-# distinction docs/runbook.md sect 7 asks you to verify, and a silently
-# "successful" unit would hide the one case that most needs a human.
+# Exits non-zero if termination genuinely fails, so the unit shows `failed`.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_DIR="${COMFY_CONFIG_DIR:-/etc/comfy-controller}"
+SERVICE_USER="${COMFY_SERVICE_USER:-comfy}"
 
 log() { printf '[on_controller_stop] %s\n' "$*" >&2; }
 
 log "controller stopped: SERVICE_RESULT=${SERVICE_RESULT:-unknown} EXIT_CODE=${EXIT_CODE:-unknown} EXIT_STATUS=${EXIT_STATUS:-unknown}"
 
-if [ "${SERVICE_RESULT:-}" != "success" ]; then
-    log "not a clean stop -- leaving the instance running for Restart=on-failure and the dead-man's" \
-        "switch (layers 1/2) to handle. (SERVICE_RESULT is unset/unknown on very old systemd or a" \
-        "manual, non-systemd invocation of this script -- same conservative behaviour applies: do nothing.)"
+if [ "${EXIT_CODE:-}" != "exited" ]; then
+    log "stopped by a signal, not by its own exit -- leaving the instance running"
     exit 0
 fi
+case "${EXIT_STATUS:-}" in
+    0) reason="batch finished" ;;
+    3) reason="run halted early (the controller already sent the alert)" ;;
+    *) log "exit status ${EXIT_STATUS:-unknown} is a stop request or a crash -- leaving the instance running"
+       exit 0 ;;
+esac
 
-log "clean finish detected -- flushing outputs, then terminating the instance"
+# Sync settings. NOT deadman.env: the sync below runs as comfy and inherits
+# this environment; deadman.sh reads the provider key itself, as root.
+# shellcheck source=/dev/null
+[ -r "${CONFIG_DIR}/comfy.env" ] && { set -a; . "${CONFIG_DIR}/comfy.env"; set +a; }
 
-if ! "${SCRIPT_DIR}/sync_outputs.sh" --once; then
-    log "final 'sync_outputs.sh --once' failed (best-effort) -- continuing to terminate the instance anyway;" \
-        "some in-flight output may not have made it off-box."
+log "${reason} -- final sync (outputs, database, logs), then terminating the instance"
+sync_cmd=("${SCRIPT_DIR}/sync_outputs.sh" --once --state)
+if [ "$(id -u)" -eq 0 ] && id "${SERVICE_USER}" >/dev/null 2>&1; then
+    sync_cmd=(runuser -u "${SERVICE_USER}" -- "${sync_cmd[@]}")  # comfy's rclone config, comfy-owned files
+fi
+if ! "${sync_cmd[@]}"; then
+    log "final sync failed (best-effort) -- terminating anyway; some output may not have left the box"
 fi
 
-exec "${SCRIPT_DIR}/deadman.sh" terminate "comfy-controller exited cleanly (batch finished)"
+exec "${SCRIPT_DIR}/deadman.sh" terminate "comfy-controller: ${reason}"

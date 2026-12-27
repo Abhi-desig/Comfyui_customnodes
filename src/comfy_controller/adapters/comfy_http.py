@@ -34,10 +34,13 @@ from ..models import ExecutionError, JobOutcome
 
 
 class ComfyValidationError(RuntimeError):
-    """POST /prompt was accepted (HTTP 200) but ComfyUI rejected the graph
-    itself — `node_errors` was non-empty. Not a transient failure; retrying
-    the same graph will not help."""
+    """ComfyUI rejected the graph itself: POST /prompt answered HTTP 400, or
+    200 with non-empty `node_errors` (queued minus some outputs). Not a
+    transient failure; retrying the same graph will not help."""
 
+
+# How often await_outcome checks that ComfyUI still knows the prompt.
+_LOST_CHECK_S = 60.0
 
 # ---------------------------------------------------------------- pure helpers
 
@@ -150,6 +153,44 @@ def strip_preview_header(frame: bytes) -> tuple[int, bytes]:
     return (frame_type, frame[4:])
 
 
+def outcome_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
+    """The one reading of a `/history/{prompt_id}` entry, for the adapter and
+    for startup reconciliation alike, so a failure keeps its real exception_type."""
+    status = entry.get("status") or {}
+    output_paths = _extract_output_paths(entry.get("outputs") or {})
+    if status.get("status_str") == "success":
+        return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=output_paths)
+    error = _error_from_history_messages(prompt_id, status.get("messages"))
+    return JobOutcome(prompt_id=prompt_id, succeeded=False, output_paths=output_paths, error=error)
+
+
+def _error_from_history_messages(prompt_id: str, messages: list[Any] | None) -> ExecutionError:
+    for msg in messages or []:
+        if isinstance(msg, (list, tuple)) and len(msg) == 2 and msg[0] == "execution_error":
+            data = msg[1] if isinstance(msg[1], dict) else {}
+            return ExecutionError(
+                prompt_id=prompt_id,
+                node_id=data.get("node_id"),
+                node_type=data.get("node_type"),
+                exception_message=data.get("exception_message", ""),
+                exception_type=data.get("exception_type", ""),
+                traceback=data.get("traceback", []) or [],
+            )
+    # No detailed message survived -- surface that the job failed rather
+    # than silently reporting success.
+    return ExecutionError(prompt_id=prompt_id, exception_message="execution failed; no detail in history")
+
+
+def _extract_output_paths(outputs: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for node_output in (outputs or {}).values():
+        for image in node_output.get("images", []) or []:
+            subfolder = image.get("subfolder") or ""
+            filename = image.get("filename", "")
+            paths.append(f"{subfolder}/{filename}" if subfolder else filename)
+    return paths
+
+
 class QueueEntry(NamedTuple):
     """ComfyUI's `/queue` returns arrays of *tuples*
     `(number, prompt_id, prompt, extra_data, outputs_to_execute)`, not dicts."""
@@ -163,7 +204,7 @@ class QueueEntry(NamedTuple):
 
 def _parse_queue_entries(raw: list[Any]) -> list[QueueEntry]:
     """Defensive: skip anything that isn't shaped like the tuple we expect
-    rather than raising, since this feeds health/queue-depth reporting and a
+    rather than raising, since this feeds the lost-prompt check and a
     malformed entry shouldn't take the whole read down."""
     entries: list[QueueEntry] = []
     for item in raw:
@@ -277,6 +318,18 @@ class ComfyHTTP:
                 return await resp.json()
             return None
 
+    # Only a request that never left is safe to send again blind; see submit() for the rest.
+    @stamina.retry(on=aiohttp.ClientConnectorError, attempts=4, wait_initial=0.2, wait_max=2.0, timeout=10)
+    async def _post_prompt(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session = await self._ensure_session()
+        async with session.post(
+            f"{self.base_url}/prompt", json=payload, timeout=aiohttp.ClientTimeout(total=10)
+        ) as resp:
+            if resp.status == 400:  # ComfyUI refused the graph; the body says why
+                raise ComfyValidationError(f"ComfyUI rejected the graph: {await resp.text()}")
+            resp.raise_for_status()
+            return await resp.json()
+
     # ------------------------------------------------------------- ComfyPort
 
     async def submit(self, graph: dict[str, Any], job_key: str, front: bool = False) -> str:
@@ -288,14 +341,35 @@ class ComfyHTTP:
         self._ensure_reader_started()
         await self._wait_connected()  # avoid racing our own execution_start
 
-        payload = {"client_id": self.client_id, "prompt": patched, "front": front}
-        data = await self._post_json("/prompt", payload)
-        assert data is not None
+        # Our own id, so a lost reply can be looked up instead of queued twice.
+        prompt_id = str(uuid.uuid4())
+        payload = {"client_id": self.client_id, "prompt": patched, "front": front, "prompt_id": prompt_id}
+        try:
+            data = await self._post_prompt(payload)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            # The reply was lost, maybe not the request. shortcut: a POST still being
+            # handled server-side reads as unknown and is sent again; fine while
+            # /prompt answers in well under the 10 s timeout.
+            if prompt_id in await self.queue_ids() or await self.history(prompt_id) is not None:
+                data = {"prompt_id": prompt_id}
+            else:
+                data = await self._post_prompt(payload)  # once, same id
+        if str(data.get("prompt_id")) != prompt_id:
+            # Otherwise every job would later look lost: we would wait on an id it never used.
+            # It is already queued under ComfyUI's own id: stop it, or every retry runs it again.
+            with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+                await self.interrupt(str(data.get("prompt_id")))
+            raise RuntimeError(
+                f"ComfyUI ignored our prompt_id (sent {prompt_id}, got {data.get('prompt_id')}) -- pin a newer ComfyUI"
+            )
         node_errors = data.get("node_errors") or {}
         if node_errors:
-            raise ComfyValidationError(f"ComfyUI rejected the graph: {node_errors}")
+            # Queued with some outputs dropped, and often already running: stop it,
+            # it is not the job we asked for.
+            with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+                await self.interrupt(prompt_id)
+            raise ComfyValidationError(f"ComfyUI rejected part of the graph: {node_errors}")
 
-        prompt_id = str(data["prompt_id"])
         self._in_flight.add(prompt_id)
         return prompt_id
 
@@ -324,17 +398,22 @@ class ComfyHTTP:
         # prompt as in flight. Leaking either means an unbounded dict for a
         # batch that runs for hours, plus a /history round-trip for that dead
         # prompt on every single websocket reconnect from here on.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         try:
-            try:
-                await asyncio.wait_for(waiter.wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                # One direct history check before giving up: covers an event
-                # that was missed entirely (dropped mid-gap, before any
-                # reconnect has had a chance to reconcile it).
-                entry = await self.history(prompt_id)
-                if entry is not None:
-                    return self._outcome_from_history(prompt_id, entry)
-                raise
+            while True:
+                try:
+                    slice_s = max(0.0, min(_LOST_CHECK_S, deadline - loop.time()))
+                    await asyncio.wait_for(waiter.wait(), timeout=slice_s)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                # A missed event, or a ComfyUI restart that emptied its queue: ask.
+                found = await self._finished_or_lost(prompt_id)
+                if found is not None:
+                    return found
+                if loop.time() >= deadline:
+                    raise asyncio.TimeoutError
 
             result = self._results.pop(prompt_id, None)
             if result is None:  # pragma: no cover - defensive; _resolve always sets one
@@ -344,11 +423,37 @@ class ComfyHTTP:
             self._waiters.pop(prompt_id, None)
             self._in_flight.discard(prompt_id)
 
-    async def queue_depth(self) -> tuple[int, int]:
+    async def queue_ids(self) -> set[str]:
+        """prompt_ids ComfyUI holds right now, running or pending."""
         data = await self._get_json("/queue")
-        running = _parse_queue_entries(data.get("queue_running", []))
-        pending = _parse_queue_entries(data.get("queue_pending", []))
-        return (len(running), len(pending))
+        entries = _parse_queue_entries(data.get("queue_running", [])) + _parse_queue_entries(
+            data.get("queue_pending", [])
+        )
+        return {e.prompt_id for e in entries}
+
+    async def _finished_or_lost(self, prompt_id: str) -> JobOutcome | None:
+        """The outcome from history; a PromptLost failure when ComfyUI knows
+        nothing of the prompt (its queue and history are in memory only, so a
+        restart forgets them); None while it is still queued or ComfyUI is down."""
+        try:
+            # Queue first: a prompt only moves queue -> history, so once it is
+            # not queued, history alone decides. The other order races.
+            if prompt_id in await self.queue_ids():
+                return None
+            entry = await self.history(prompt_id)
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+        if entry is not None:
+            return outcome_from_history(prompt_id, entry)
+        return JobOutcome(
+            prompt_id=prompt_id,
+            succeeded=False,
+            error=ExecutionError(
+                prompt_id=prompt_id,
+                exception_type="PromptLost",
+                exception_message="ComfyUI no longer knows this prompt (restarted?)",
+            ),
+        )
 
     async def history(self, prompt_id: str) -> dict[str, Any] | None:
         data = await self._get_json(f"/history/{prompt_id}")
@@ -370,6 +475,8 @@ class ComfyHTTP:
     async def interrupt(self, prompt_id: str | None = None) -> None:
         payload = {"prompt_id": prompt_id} if prompt_id else None
         await self._post_json("/interrupt", payload)
+        if prompt_id:  # /interrupt only stops it while running; a queued one must be deleted
+            await self._post_json("/queue", {"delete": [prompt_id]})
 
     # --------------------------------------------------------------- ws loop
 
@@ -428,13 +535,13 @@ class ComfyHTTP:
 
     async def _reconcile_in_flight(self) -> None:
         # A history entry only exists once execution has actually finished
-        # (success or error) — FakeComfy even sets status.completed=False on
-        # an error entry, so presence in history (not that flag) is what
-        # means "terminal" here.
+        # (success or error), so presence in history (not status.completed)
+        # means "terminal". A reconnect is also when a restarted ComfyUI has
+        # forgotten our prompts: report those lost now, not after a timeout.
         for prompt_id in list(self._in_flight):
-            entry = await self.history(prompt_id)
-            if entry is not None:
-                await self._resolve(prompt_id, self._outcome_from_history(prompt_id, entry))
+            found = await self._finished_or_lost(prompt_id)
+            if found is not None:
+                await self._resolve(prompt_id, found)
 
     async def _dispatch_event(self, event: dict[str, Any]) -> None:
         for queue in list(self._subscribers):
@@ -458,7 +565,7 @@ class ComfyHTTP:
             await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False, error=error))
         elif etype == "execution_success":
             entry = await self.history(prompt_id)
-            paths = self._extract_output_paths((entry or {}).get("outputs", {}))
+            paths = _extract_output_paths((entry or {}).get("outputs", {}))
             await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=paths))
         elif etype == "execution_interrupted":
             await self._resolve(prompt_id, JobOutcome(prompt_id=prompt_id, succeeded=False))
@@ -467,41 +574,3 @@ class ComfyHTTP:
         self._results[prompt_id] = outcome
         self._in_flight.discard(prompt_id)
         self._waiters.setdefault(prompt_id, asyncio.Event()).set()
-
-    # ------------------------------------------------------- history parsing
-
-    def _outcome_from_history(self, prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
-        status = entry.get("status") or {}
-        outputs = entry.get("outputs") or {}
-        output_paths = self._extract_output_paths(outputs)
-        if status.get("status_str") == "success":
-            return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=output_paths)
-        error = self._error_from_history_messages(prompt_id, status.get("messages"))
-        return JobOutcome(prompt_id=prompt_id, succeeded=False, output_paths=output_paths, error=error)
-
-    @staticmethod
-    def _error_from_history_messages(prompt_id: str, messages: list[Any] | None) -> ExecutionError:
-        for msg in messages or []:
-            if isinstance(msg, (list, tuple)) and len(msg) == 2 and msg[0] == "execution_error":
-                data = msg[1] if isinstance(msg[1], dict) else {}
-                return ExecutionError(
-                    prompt_id=prompt_id,
-                    node_id=data.get("node_id"),
-                    node_type=data.get("node_type"),
-                    exception_message=data.get("exception_message", ""),
-                    exception_type=data.get("exception_type", ""),
-                    traceback=data.get("traceback", []) or [],
-                )
-        # No detailed message survived (e.g. FakeComfy's minimal history) —
-        # surface that the job failed rather than silently reporting success.
-        return ExecutionError(prompt_id=prompt_id, exception_message="execution failed; no detail in history")
-
-    @staticmethod
-    def _extract_output_paths(outputs: dict[str, Any]) -> list[str]:
-        paths: list[str] = []
-        for node_output in (outputs or {}).values():
-            for image in node_output.get("images", []) or []:
-                subfolder = image.get("subfolder") or ""
-                filename = image.get("filename", "")
-                paths.append(f"{subfolder}/{filename}" if subfolder else filename)
-        return paths

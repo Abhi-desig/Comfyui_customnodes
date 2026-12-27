@@ -24,8 +24,6 @@ from comfy_controller.adapters.sqlite_store import SQLiteStore
 from comfy_controller.models import Asset, AssetKind
 from comfy_controller.planner import (
     PlanError,
-    TokenAssumptions,
-    _percentile,
     build_plan,
     exit_code,
     plan_to_dict,
@@ -68,10 +66,9 @@ def _seed_attempt(
     after the previous row), then one terminal transition row `final_gap`
     seconds after the last SUBMITTED row.
 
-    `_extract_group_stats` (planner.py) measures a job's duration as the gap
-    from its own SUBMITTED row to whatever comes next -- for a single-
-    submission attempt, that is exactly `final_gap`, which is what most
-    tests below control directly.
+    planner.py measures a job's duration as the gap from its own SUBMITTED
+    row to whatever comes next -- for a single-submission attempt, that is
+    exactly `final_gap`, which is what most tests below control directly.
     """
     ts = t0
     conn.execute(
@@ -91,6 +88,22 @@ def _seed_attempt(
     )
 
 
+def _seed(db_path: Path, durations: list[float], wf: str = "wf.json") -> list[Asset]:
+    """One single-submission attempt per duration; returns the seeded assets."""
+    conn = sqlite3.connect(db_path)
+    try:
+        assets = []
+        for i, d in enumerate(durations):
+            asset = Asset(id=f"a{i}", workflow=wf)
+            assets.append(asset)
+            _seed_asset(conn, asset)
+            _seed_attempt(conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=d)
+        conn.commit()
+    finally:
+        conn.close()
+    return assets
+
+
 def _rubric(**overrides) -> RubricConfig:
     defaults = dict(
         model="claude-opus-5",
@@ -103,100 +116,52 @@ def _rubric(**overrides) -> RubricConfig:
     return RubricConfig(**defaults)
 
 
-# ------------------------------------------------------------------ percentile
-
-
-def test_percentile_matches_hand_computed_median_and_p90():
-    data = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0]
-    assert _percentile(data, 0.5) == pytest.approx(55.0)
-    assert _percentile(data, 0.9) == pytest.approx(91.0)
-
-
-def test_percentile_single_value():
-    assert _percentile([42.0], 0.5) == 42.0
-    assert _percentile([42.0], 0.9) == 42.0
-
-
 # --------------------------------------------------------------------- duration
 
 
-def test_duration_stats_from_history_median_and_p90(tmp_path):
+def test_duration_p50_p90_from_history(tmp_path):
     db_path = _make_db(tmp_path)
-    wf = "wf.json"
-    durations = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0]
+    assets = _seed(db_path, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0])
 
-    conn = sqlite3.connect(db_path)
-    try:
-        assets = []
-        for i, d in enumerate(durations):
-            asset = Asset(id=f"a{i}", workflow=wf)
-            assets.append(asset)
-            _seed_asset(conn, asset)
-            _seed_attempt(conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=d)
-        conn.commit()
-    finally:
-        conn.close()
-
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric())
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric())
     wf_plan = plan.workflows[0]
-    assert wf_plan.duration.source == "history"
-    assert wf_plan.duration.sample_size == 10
-    assert wf_plan.duration.median_s == pytest.approx(55.0)
-    assert wf_plan.duration.p90_s == pytest.approx(91.0)
-    assert wf_plan.duration.low_confidence is False
+    assert wf_plan.samples == 10
+    assert wf_plan.p50_s == pytest.approx(55.0)
+    assert wf_plan.p90_s == pytest.approx(91.0)
+    assert plan.warnings == []
 
 
-def test_duration_low_confidence_below_threshold(tmp_path):
+def test_thin_history_warns(tmp_path):
     db_path = _make_db(tmp_path)
-    wf = "wf.json"
-    conn = sqlite3.connect(db_path)
-    try:
-        assets = []
-        for i, d in enumerate([10.0, 20.0]):
-            asset = Asset(id=f"a{i}", workflow=wf)
-            assets.append(asset)
-            _seed_asset(conn, asset)
-            _seed_attempt(conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=d)
-        conn.commit()
-    finally:
-        conn.close()
+    assets = _seed(db_path, [10.0, 20.0])
 
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric())
-    wf_plan = plan.workflows[0]
-    assert wf_plan.duration.sample_size == 2
-    assert wf_plan.duration.low_confidence is True
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric())
+    assert plan.workflows[0].samples == 2
     assert any("rough guess" in w for w in plan.warnings)
 
 
 def test_empty_history_requires_assume_seconds(tmp_path):
     db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
-
     with pytest.raises(PlanError, match="assume-seconds"):
-        build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric())
+        build_plan([Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric())
 
 
 def test_empty_history_falls_back_to_assume_seconds(tmp_path):
     db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
-
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=42.0)
+    plan = build_plan([Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(), assume_seconds=42.0)
     wf_plan = plan.workflows[0]
-    assert wf_plan.duration.source == "assumed"
-    assert wf_plan.duration.sample_size == 0
-    assert wf_plan.duration.median_s == 42.0
-    assert wf_plan.duration.p90_s == 42.0
-    assert any("no per-job duration history" in w for w in plan.warnings)
+    assert wf_plan.samples == 0
+    assert wf_plan.p50_s == wf_plan.p90_s == 42.0
+    assert wf_plan.retry_multiplier == 1.0
+    assert any("no history" in w for w in plan.warnings)
 
 
 def test_no_history_db_file_at_all(tmp_path):
     """A config nobody has ever run against: db_path doesn't exist yet."""
     db_path = tmp_path / "never-created.db"
+    plan = build_plan([Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(), assume_seconds=10.0)
+    assert plan.workflows[0].samples == 0
     assert not db_path.exists()
-    assets = [Asset(id="a0", workflow="wf.json")]
-
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=10.0)
-    assert plan.workflows[0].duration.source == "assumed"
 
 
 # ------------------------------------------------------------------------ retry
@@ -224,25 +189,14 @@ def test_retry_multiplier_from_observed_extra_submissions(tmp_path):
     finally:
         conn.close()
 
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric())
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric())
     wf_plan = plan.workflows[0]
     # total observed = 5*1 + 5*2 = 15; total expected (single assets) = 10.
-    assert wf_plan.retry.multiplier == pytest.approx(1.5)
-    assert wf_plan.retry.source == "history"
-    assert wf_plan.retry.sample_size == 10  # 10 judged (verdict-bearing) attempts
+    assert wf_plan.retry_multiplier == pytest.approx(1.5)
+    assert wf_plan.jobs == pytest.approx(10 * 1.5)
 
 
-def test_retry_multiplier_assumed_when_no_history(tmp_path):
-    db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=10.0)
-    wf_plan = plan.workflows[0]
-    assert wf_plan.retry.source == "assumed"
-    assert wf_plan.retry.multiplier == 1.0
-    assert any("no retry history" in w for w in plan.warnings)
-
-
-def test_sequence_frame_count_multiplies_naive_jobs_and_sets_expected(tmp_path):
+def test_sequence_frame_count_is_the_expected_job_count(tmp_path):
     db_path = _make_db(tmp_path)
     wf = "wf.json"
     conn = sqlite3.connect(db_path)
@@ -250,143 +204,58 @@ def test_sequence_frame_count_multiplies_naive_jobs_and_sets_expected(tmp_path):
         seq_asset = Asset(id="seq0", workflow=wf, kind=AssetKind.SEQUENCE, frame_count=5)
         _seed_asset(conn, seq_asset)
         # 5 frames submitted, no retries -> observed == expected == 5.
-        _seed_attempt(
-            conn, seq_asset.id, attempt=1, t0=0.0,
-            submission_gaps=[1.0, 1.0, 1.0, 1.0], final_gap=1.0,
-        )
+        _seed_attempt(conn, seq_asset.id, attempt=1, t0=0.0, submission_gaps=[1.0] * 5, final_gap=1.0)
         conn.commit()
     finally:
         conn.close()
 
     plan_assets = [Asset(id="new-seq", workflow=wf, kind=AssetKind.SEQUENCE, frame_count=5)]
-    plan = build_plan(plan_assets, db_path=db_path, concurrency=1, rubric=_rubric())
-    wf_plan = plan.workflows[0]
-    assert wf_plan.naive_jobs == 5
-    assert wf_plan.retry.multiplier == pytest.approx(1.0)
-    assert wf_plan.kind_counts == {"single": 0, "sequence": 1}
+    plan = build_plan(plan_assets, db_path=db_path, rubric=_rubric())
+    assert plan.workflows[0].retry_multiplier == pytest.approx(1.0)
+    assert plan.workflows[0].jobs == pytest.approx(5.0)
 
 
-# --------------------------------------------------------------------- prefilter
+# ------------------------------------------------------------------- judge cost
 
 
-def test_prefilter_shortcircuit_rate_detected(tmp_path):
+def test_judge_cost_arithmetic(tmp_path):
     db_path = _make_db(tmp_path)
-    wf = "wf.json"
-    conn = sqlite3.connect(db_path)
-    try:
-        assets = []
-        for i in range(3):
-            asset = Asset(id=f"pf{i}", workflow=wf)
-            assets.append(asset)
-            _seed_asset(conn, asset)
-            _seed_attempt(
-                conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=5.0,
-                verdict_summary="fail:prefilter_sharpness",
-            )
-        for i in range(2):
-            asset = Asset(id=f"pf-mixed{i}", workflow=wf)
-            assets.append(asset)
-            _seed_asset(conn, asset)
-            _seed_attempt(
-                conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=5.0,
-                verdict_summary="fail:prefilter_exposure,prefilter_aspect_ratio",
-            )
-        for i in range(5):
-            asset = Asset(id=f"real{i}", workflow=wf)
-            assets.append(asset)
-            _seed_asset(conn, asset)
-            _seed_attempt(
-                conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=5.0,
-                verdict_summary="pass",
-            )
-        conn.commit()
-    finally:
-        conn.close()
-
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric())
-    assert plan.judge_cost.prefilter.source == "history"
-    assert plan.judge_cost.prefilter.sample_size == 10
-    assert plan.judge_cost.prefilter.shortcircuit_rate == pytest.approx(0.5)
-
-    # The worst-case judge cost (never short-circuits) must be strictly
-    # higher than the history-informed estimate, since 50% of sessions
-    # historically never called the paid API at all.
-    assert plan.judge_cost.usd_worst_case > plan.judge_cost.usd_estimate > 0
-
-
-def test_prefilter_not_confused_by_a_real_rubric_check_named_similarly(tmp_path):
-    db_path = _make_db(tmp_path)
-    wf = "wf.json"
-    conn = sqlite3.connect(db_path)
-    try:
-        asset = Asset(id="a0", workflow=wf)
-        _seed_asset(conn, asset)
-        # A real judge failure (not every failed check is a prefilter_* name)
-        # must never be counted as a short-circuit.
-        _seed_attempt(
-            conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=5.0,
-            verdict_summary="fail:prefilter_sharpness,composition",
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    plan = build_plan([asset], db_path=db_path, concurrency=1, rubric=_rubric())
-    assert plan.judge_cost.prefilter.shortcircuit_rate == pytest.approx(0.0)
+    assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(2)]
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric(), assume_seconds=10.0)
+    # 2 jobs x self-consistency 3 = 6 calls; per call 1200 in @ $3 + 350 out @ $15
+    # + 2500 cache-read @ $3 x 0.1, per million tokens.
+    assert plan.judge_calls == 6
+    assert plan.judge_usd == pytest.approx(6 * (1200 * 3.0 + 350 * 15.0 + 2500 * 3.0 * 0.1) / 1e6)
 
 
 def test_missing_pricing_warns_and_costs_zero(tmp_path):
     db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
-    rubric = _rubric(model="claude-opus-5", pricing={})  # no entry for the configured model
-
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=rubric, assume_seconds=10.0)
-    assert plan.judge_cost.usd_estimate == 0.0
+    plan = build_plan(
+        [Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(pricing={}), assume_seconds=10.0
+    )
+    assert plan.judge_usd == 0.0
     assert any("no `pricing:` entry" in w for w in plan.warnings)
 
 
 # ------------------------------------------------------------------ wall clock
 
 
-def test_wall_clock_and_gpu_cost_arithmetic(tmp_path):
+def test_wall_clock_is_serial_sum_and_gpu_cost(tmp_path):
     db_path = _make_db(tmp_path)
     assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(8)]
 
-    plan = build_plan(
-        assets, db_path=db_path, concurrency=4, rubric=_rubric(), assume_seconds=100.0, gpu_hourly_rate=3.0,
-    )
-    wf_plan = plan.workflows[0]
-    # Flat assumed duration -> no distribution, median == p90, retry x1.0.
-    assert wf_plan.naive_jobs == 8
-    assert wf_plan.job_seconds_median == pytest.approx(8 * 100.0)
-    assert wf_plan.job_seconds_p90 == pytest.approx(8 * 100.0)
-
-    expected_hours = (8 * 100.0) / 4 / 3600.0
-    assert plan.wall_clock_hours_low == pytest.approx(expected_hours)
-    assert plan.wall_clock_hours_high == pytest.approx(expected_hours)
-
-    assert plan.gpu_cost.hourly_rate == 3.0
-    assert plan.gpu_cost.usd_low == pytest.approx(expected_hours * 3.0)
-    assert plan.gpu_cost.usd_high == pytest.approx(expected_hours * 3.0)
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric(), assume_seconds=100.0, gpu_hourly_rate=3.0)
+    expected_hours = 8 * 100.0 / 3600.0  # one ComfyUI: jobs run one after another
+    assert plan.hours_p50 == pytest.approx(expected_hours)
+    assert plan.hours_p90 == pytest.approx(expected_hours)
+    assert plan.gpu_usd == pytest.approx(expected_hours * 3.0)
 
 
 def test_gpu_cost_not_estimated_without_hourly_rate(tmp_path):
     db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=10.0)
-    assert plan.gpu_cost.hourly_rate is None
-    assert plan.gpu_cost.usd_low is None
-    assert plan.gpu_cost.usd_high is None
-    assert any("GPU cost was not estimated" in w for w in plan.warnings)
-
-
-def test_higher_concurrency_reduces_wall_clock(tmp_path):
-    db_path = _make_db(tmp_path)
-    assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(10)]
-
-    slow = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=60.0)
-    fast = build_plan(assets, db_path=db_path, concurrency=5, rubric=_rubric(), assume_seconds=60.0)
-    assert fast.wall_clock_hours_high == pytest.approx(slow.wall_clock_hours_high / 5)
+    plan = build_plan([Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(), assume_seconds=10.0)
+    assert plan.gpu_usd is None
+    assert "n/a (pass --gpu-hourly-rate)" in render_text(plan)
 
 
 # ------------------------------------------------------------------------ deadline
@@ -397,13 +266,11 @@ def test_deadline_resolution_hours_and_hhmm():
     assert resolve_deadline_hours(deadline=None, hours=8.0, now=now) == 8.0
 
     # 07:00 tomorrow, from 23:00 -- 8 hours away.
-    hours = resolve_deadline_hours(deadline="07:00", hours=None, now=now)
-    assert hours == pytest.approx(8.0)
+    assert resolve_deadline_hours(deadline="07:00", hours=None, now=now) == pytest.approx(8.0)
 
     # Already-passed time today rolls to tomorrow, not a negative number.
     later_now = dt.datetime(2026, 9, 28, 8, 0, 0)
-    hours2 = resolve_deadline_hours(deadline="07:00", hours=None, now=later_now)
-    assert hours2 == pytest.approx(23.0)
+    assert resolve_deadline_hours(deadline="07:00", hours=None, now=later_now) == pytest.approx(23.0)
 
     assert resolve_deadline_hours(deadline=None, hours=None, now=now) is None
 
@@ -415,89 +282,53 @@ def test_deadline_resolution_rejects_bad_input():
     with pytest.raises(PlanError):
         resolve_deadline_hours(deadline="not-a-time", hours=None, now=now)
     with pytest.raises(PlanError):
+        resolve_deadline_hours(deadline="25:00", hours=None, now=now)
+    with pytest.raises(PlanError):
         resolve_deadline_hours(deadline=None, hours=-1.0, now=now)
 
 
 def test_deadline_verdict_comfortable(tmp_path):
     db_path = _make_db(tmp_path)
     assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(4)]
-    # 4 jobs * 10s / concurrency 4 = 10s wall clock, tiny compared to 1h deadline.
-    plan = build_plan(
-        assets, db_path=db_path, concurrency=4, rubric=_rubric(), assume_seconds=10.0, deadline_hours=1.0,
-    )
-    assert plan.deadline.verdict == "comfortable"
-    assert plan.deadline.suggestions == []
+    # 4 jobs * 10s = 40s, tiny compared to a 1h deadline.
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric(), assume_seconds=10.0, deadline_hours=1.0)
+    assert plan.verdict == "comfortable"
     assert exit_code(plan) == 0
 
 
-def test_deadline_verdict_will_not_finish_has_suggestions(tmp_path):
+def test_deadline_verdict_will_not_finish(tmp_path):
     db_path = _make_db(tmp_path)
     assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(100)]
-    # 100 jobs * 3600s / concurrency 1 = 100h, deadline of 1h is nowhere close.
-    plan = build_plan(
-        assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=3600.0, deadline_hours=1.0,
-    )
-    assert plan.deadline.verdict == "will_not_finish"
-    assert plan.deadline.suggestions  # non-empty: concurrency / fewer assets / later deadline
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric(), assume_seconds=3600.0, deadline_hours=1.0)
+    assert plan.verdict == "will_not_finish"
     assert exit_code(plan) == 1
 
 
-def test_deadline_verdict_tight_when_median_fits_but_p90_does_not(tmp_path):
+def test_deadline_verdict_tight_when_p50_fits_but_p90_does_not(tmp_path):
     db_path = _make_db(tmp_path)
-    wf = "wf.json"
-    conn = sqlite3.connect(db_path)
-    try:
-        assets = []
-        # A wide duration spread: most jobs are fast, a long tail is very slow,
-        # so p90 >> median for this workflow's per-job time.
-        durations = [10.0] * 8 + [500.0, 1000.0]
-        for i, d in enumerate(durations):
-            asset = Asset(id=f"a{i}", workflow=wf)
-            assets.append(asset)
-            _seed_asset(conn, asset)
-            _seed_attempt(conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=d)
-        conn.commit()
-    finally:
-        conn.close()
+    _seed(db_path, [10.0] * 8 + [500.0, 1000.0])  # p90 >> p50
 
-    plan_assets = [Asset(id="new0", workflow=wf)]
-    # naive_jobs=1, concurrency=1: median duration and p90 duration bound the
-    # wall-clock hours directly.
-    plan_low = build_plan(plan_assets, db_path=db_path, concurrency=1, rubric=_rubric())
-    median_h = plan_low.wall_clock_hours_low
-    p90_h = plan_low.wall_clock_hours_high
-    assert median_h < p90_h  # sanity: the seeded spread actually produced a gap
+    plan_assets = [Asset(id="new0", workflow="wf.json")]
+    estimate = build_plan(plan_assets, db_path=db_path, rubric=_rubric())
+    assert estimate.hours_p50 < estimate.hours_p90
 
-    tight_deadline = (median_h + p90_h) / 2
-    plan = build_plan(
-        plan_assets, db_path=db_path, concurrency=1, rubric=_rubric(), deadline_hours=tight_deadline,
-    )
-    assert plan.deadline.verdict == "tight"
+    tight_deadline = (estimate.hours_p50 + estimate.hours_p90) / 2
+    plan = build_plan(plan_assets, db_path=db_path, rubric=_rubric(), deadline_hours=tight_deadline)
+    assert plan.verdict == "tight"
     assert exit_code(plan) == 0  # tight does not gate an automated start, only will_not_finish does
 
 
 def test_no_deadline_given_reports_estimate_only(tmp_path):
     db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
-    plan = build_plan(assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=10.0)
-    assert plan.deadline.verdict == "no_deadline"
-    assert plan.deadline.deadline_hours is None
+    plan = build_plan([Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(), assume_seconds=10.0)
+    assert plan.verdict == "no_deadline"
+    assert plan.deadline_hours is None
     assert exit_code(plan) == 0
 
 
-# ----------------------------------------------------------------- input errors
-
-
 def test_build_plan_rejects_empty_manifest(tmp_path):
-    db_path = _make_db(tmp_path)
     with pytest.raises(PlanError):
-        build_plan([], db_path=db_path, concurrency=1, rubric=_rubric())
-
-
-def test_build_plan_rejects_bad_concurrency(tmp_path):
-    db_path = _make_db(tmp_path)
-    with pytest.raises(PlanError):
-        build_plan([Asset(id="a0", workflow="wf.json")], db_path=db_path, concurrency=0, rubric=_rubric())
+        build_plan([], db_path=_make_db(tmp_path), rubric=_rubric())
 
 
 # --------------------------------------------------------------------- rendering
@@ -505,31 +336,24 @@ def test_build_plan_rejects_bad_concurrency(tmp_path):
 
 def test_render_text_contains_key_sections(tmp_path):
     db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
     plan = build_plan(
-        assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=10.0,
+        [Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(), assume_seconds=10.0,
         gpu_hourly_rate=2.0, deadline_hours=1.0,
     )
     text = render_text(plan)
-    assert "comfyctl plan" in text
-    assert "wf.json" in text
-    assert "wall-clock estimate" in text
-    assert "judge cost estimate" in text
-    assert "gpu cost estimate" in text
-    assert "DEADLINE" in text
-    assert "FITS COMFORTABLY" in text
+    for needle in ("comfyctl plan", "wf.json", "wall-clock estimate", "judge cost estimate",
+                   "gpu cost estimate", "DEADLINE", "FITS COMFORTABLY"):
+        assert needle in text
 
 
 def test_plan_to_dict_is_json_serializable(tmp_path):
     db_path = _make_db(tmp_path)
-    assets = [Asset(id="a0", workflow="wf.json")]
     plan = build_plan(
-        assets, db_path=db_path, concurrency=1, rubric=_rubric(), assume_seconds=10.0, deadline_hours=1.0,
+        [Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(), assume_seconds=10.0,
+        deadline_hours=1.0,
     )
-    data = plan_to_dict(plan)
-    dumped = json.dumps(data)
-    reloaded = json.loads(dumped)
-    assert reloaded["deadline"]["verdict"] == "comfortable"
+    reloaded = json.loads(json.dumps(plan_to_dict(plan)))
+    assert reloaded["verdict"] == "comfortable"
     assert reloaded["workflows"][0]["workflow"] == "wf.json"
 
 
@@ -543,34 +367,66 @@ def _write_workflow(tmp_path: Path) -> Path:
     return path
 
 
-def test_cmd_plan_end_to_end(tmp_path, capsys):
-    wf = _write_workflow(tmp_path)
-    manifest = tmp_path / "m.yaml"
-    manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(wf)}]))
-
-    config_path = tmp_path / "config.yaml"
+def _write_config(tmp_path: Path, concurrency: int = 2) -> Path:
+    config_path = tmp_path / f"config-{concurrency}.yaml"
     config_path.write_text(
         yaml.safe_dump(
             {
                 "judge_backend": "fake",
                 "db_path": str(tmp_path / "batch.db"),
                 "rubric_path": str(tmp_path / "no-such-rubric.yaml"),
-                "concurrency": 2,
+                "concurrency": concurrency,
             }
         )
     )
+    return config_path
+
+
+def test_cmd_plan_end_to_end(tmp_path, capsys):
+    wf = _write_workflow(tmp_path)
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(wf)}]))
 
     # Through `cli.main` (not a bare `args.func`) so `configure_logging()` has
     # routed structlog's own chatter (e.g. `CostTracker`'s `judge.usage` debug
     # line) to stderr -- otherwise it would land on stdout, right where the
     # `--json` output is supposed to be the only thing printed.
-    code = cli.main(["plan", "--config", str(config_path), str(manifest), "--assume-seconds", "30", "--json"])
-    out = capsys.readouterr().out
-    data = json.loads(out)
+    argv = ["plan", "--config", str(_write_config(tmp_path)), str(manifest)]
+    code = cli.main([*argv, "--assume-seconds", "30", "--json"])
+    data = json.loads(capsys.readouterr().out)
 
     assert code == 0
     assert data["workflows"][0]["workflow"] == str(wf)
-    assert data["deadline"]["verdict"] == "no_deadline"
+    assert data["verdict"] == "no_deadline"
+
+
+def test_concurrency_does_not_change_wall_time(tmp_path, capsys):
+    """One ComfyUI runs one job at a time: the config's concurrency must not
+    shrink the estimate (it used to divide by it)."""
+    wf = _write_workflow(tmp_path)
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(yaml.safe_dump([{"id": f"a{i}", "workflow": str(wf)} for i in range(8)]))
+
+    hours = []
+    for concurrency in (1, 4):
+        argv = ["plan", "--config", str(_write_config(tmp_path, concurrency)), str(manifest)]
+        assert cli.main([*argv, "--assume-seconds", "60", "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        hours.append((data["hours_p50"], data["hours_p90"]))
+    assert hours[0] == hours[1]
+    assert hours[0][1] == pytest.approx(8 * 60 / 3600)
+
+
+def test_history_logged_at_concurrency_counts_each_gpu_second_once(tmp_path):
+    """Last night: 4 workers, 60 s of GPU per job, one ComfyUI queue. Each logged
+    job time is ~240 s (waiting behind the other 3). 40 jobs really took 40 min,
+    so a 1 h deadline fits -- summing the raw logged times would say 2.7 h."""
+    db = _make_db(tmp_path)
+    _seed(db, [240.0] * 40)
+    new = [Asset(id=f"n{i}", workflow="wf.json") for i in range(40)]
+    plan = build_plan(new, db_path=db, rubric=RubricConfig(), deadline_hours=1.0, history_concurrency=4)
+    assert plan.hours_p90 == pytest.approx(40 * 60 / 3600)
+    assert plan.verdict == "comfortable"
 
 
 def test_cmd_plan_missing_assume_seconds_errors_via_main(tmp_path, capsys):
@@ -578,18 +434,7 @@ def test_cmd_plan_missing_assume_seconds_errors_via_main(tmp_path, capsys):
     manifest = tmp_path / "m.yaml"
     manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(wf)}]))
 
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        yaml.safe_dump(
-            {
-                "judge_backend": "fake",
-                "db_path": str(tmp_path / "batch.db"),
-                "rubric_path": str(tmp_path / "no-such-rubric.yaml"),
-            }
-        )
-    )
-
-    code = cli.main(["plan", "--config", str(config_path), str(manifest)])
+    code = cli.main(["plan", "--config", str(_write_config(tmp_path)), str(manifest)])
     err = capsys.readouterr().err
     assert code == 1
     assert "assume-seconds" in err

@@ -10,6 +10,9 @@ Faithful to the real server where it matters:
   * `front=True` jumps the queue
   * the ZOMBIE fault keeps HTTP answering 200 while nothing ever executes,
     exactly as issue #16312 behaves
+  * `/prompt` validates like the real server: unknown node types and graphs
+    with no output node are rejected with HTTP 400 and an EMPTY node_errors
+  * queue and history live in memory, so `restart()` loses them
 """
 
 from __future__ import annotations
@@ -30,6 +33,15 @@ _PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
     "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 )
+
+
+# Node types this fake "has installed", and which of them are output nodes.
+# Real ComfyUI refuses anything else with error.type "missing_node_type".
+KNOWN_NODES: dict[str, bool] = {
+    "CheckpointLoaderSimple": False, "CLIPTextEncode": False, "KSampler": False,
+    "EmptyLatentImage": False, "VAEDecode": False, "LoadImage": False, "EmptyImage": False,
+    "SaveImage": True, "PreviewImage": True,
+}
 
 
 class Fault(str, enum.Enum):
@@ -67,6 +79,13 @@ class FakeComfyState:
     submitted_count: int = 0
     free_calls: list[dict[str, bool]] = field(default_factory=list)
     interrupted: list[str] = field(default_factory=list)
+    # Set to a node_errors dict to make the next submit fail input validation.
+    reject_node_errors: dict[str, Any] | None = None
+    # Race switches: run the whole job before answering the POST (M5), or
+    # queue the job and then drop the connection without answering (M2).
+    emit_before_response: bool = False
+    queue_then_drop_response: bool = False
+    argv: list[str] = field(default_factory=lambda: ["main.py"])
 
     def fault_active(self) -> bool:
         return self.fault is not Fault.NONE and self.submitted_count > self.fault_after_n_jobs
@@ -96,6 +115,7 @@ class FakeComfy:
         app.router.add_post("/free", self._post_free)
         app.router.add_post("/interrupt", self._post_interrupt)
         app.router.add_get("/system_stats", self._system_stats)
+        app.router.add_get("/object_info", self._object_info)
         app.router.add_get("/ws", self._ws)
 
         self._runner = web.AppRunner(app)
@@ -111,6 +131,20 @@ class FakeComfy:
             self._worker.cancel()
         if self._runner:
             await self._runner.cleanup()
+
+    async def restart(self) -> None:
+        """What a real ComfyUI restart does to clients: the in-memory queue and
+        history are gone, every WebSocket drops, and the worker starts fresh."""
+        if self._worker:
+            self._worker.cancel()
+        self._queue.clear()
+        self._running = None
+        self._history.clear()
+        for ws in list(self._sockets.values()):
+            await ws.close()
+        self._sockets.clear()
+        self.state.fault = Fault.NONE
+        self._worker = asyncio.create_task(self._prompt_worker())
 
     # ------------------------------------------------------------------- ws plumbing
 
@@ -144,16 +178,62 @@ class FakeComfy:
 
     # ---------------------------------------------------------------------- routes
 
+    @staticmethod
+    def _reject(kind: str, message: str, node_errors: dict[str, Any] | None = None) -> web.Response:
+        # Same body shape as ComfyUI's server.py post_prompt on a failed validate_prompt.
+        return web.json_response(
+            {"error": {"type": kind, "message": message, "details": "", "extra_info": {}},
+             "node_errors": node_errors or {}},
+            status=400)
+
+    def _validate(self, graph: Any) -> web.Response | None:
+        if not isinstance(graph, dict) or not graph:
+            return self._reject("no_prompt", "No prompt provided")
+        for node in graph.values():
+            if not isinstance(node, dict) or "class_type" not in node:
+                return self._reject("invalid_prompt", "a node is missing the class_type property")
+            if node["class_type"] not in KNOWN_NODES:
+                return self._reject("missing_node_type", f"Node '{node['class_type']}' not found")
+        if not any(KNOWN_NODES[n["class_type"]] for n in graph.values()):
+            return self._reject("prompt_no_outputs", "Prompt has no outputs")
+        if self.state.reject_node_errors is not None:
+            errors, self.state.reject_node_errors = self.state.reject_node_errors, None
+            return self._reject("prompt_outputs_failed_validation",
+                                "Prompt outputs failed validation", errors)
+        return None
+
     async def _post_prompt(self, request: web.Request) -> web.Response:
         body = await request.json()
+        graph = body.get("prompt")
+        rejected = self._validate(graph)
+        if rejected is not None:
+            return rejected
+        prompt_id = body.get("prompt_id") or uuid.uuid4().hex
+        try:
+            uuid.UUID(str(prompt_id))
+        except ValueError:
+            return web.json_response({"error": "prompt_id must be a valid UUID"}, status=400)
         self._number += 1
         number = -self._number if body.get("front") else self._number
-        job = _Job(uuid.uuid4().hex, body.get("client_id", ""), body.get("prompt", {}), number)
+        job = _Job(str(prompt_id), body.get("client_id", ""), graph, number)
         self.state.submitted_count += 1
-        # A zombie still accepts jobs into the queue and returns 200. That is the bug.
-        self._queue.append(job)
-        self._queue.sort(key=lambda j: j.number)
+        if self.state.emit_before_response:
+            await self._execute(job)
+            await asyncio.sleep(0.05)  # so the client really reads the events before the reply
+        else:
+            # A zombie still accepts jobs into the queue and returns 200. That is the bug.
+            self._queue.append(job)
+            self._queue.sort(key=lambda j: j.number)
+        if self.state.queue_then_drop_response:
+            self.state.queue_then_drop_response = False
+            assert request.transport is not None
+            request.transport.close()
+            raise web.HTTPInternalServerError()  # never reaches the client: the socket is gone
         return web.json_response({"prompt_id": job.prompt_id, "number": number, "node_errors": {}})
+
+    async def _object_info(self, request: web.Request) -> web.Response:
+        return web.json_response({name: {"name": name, "output_node": out, "input": {"required": {}}}
+                                  for name, out in KNOWN_NODES.items()})
 
     async def _get_queue(self, request: web.Request) -> web.Response:
         def tup(j: _Job) -> list[Any]:
@@ -192,7 +272,8 @@ class FakeComfy:
     async def _system_stats(self, request: web.Request) -> web.Response:
         # Deliberately keeps answering 200 during a zombie — this is why it must
         # never be used as a health check.
-        return web.json_response({"system": {"comfyui_version": "fake"}, "devices": []})
+        return web.json_response({"system": {"comfyui_version": "fake", "argv": self.state.argv},
+                                  "devices": []})
 
     # ----------------------------------------------------------------- the worker
 
@@ -243,9 +324,10 @@ class FakeComfy:
                        "exception_type": err[0], "exception_message": err[1],
                        "traceback": [], "current_inputs": {}, "current_outputs": []}
             await self._send("execution_error", payload, cid)   # submitting client only
+            # Real ComfyUI keeps the error payload in the history entry's messages.
             self._history[pid] = {"prompt": [], "outputs": {},
                                   "status": {"status_str": "error", "completed": False,
-                                             "messages": []}}
+                                             "messages": [["execution_error", payload]]}}
             return
 
         if fault is Fault.NONE:

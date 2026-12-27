@@ -1,0 +1,20 @@
+# deploy/comfy-deadman-ceiling.timer
+#
+# Dead-man's switch, LAYER 1: terminate the instance a fixed time after boot,
+# whatever else is or isn't running. OnBootSec counts from boot, so restarting
+# anything (even this timer) can never push the deadline later. Keep it equal
+# to DEADMAN_HARD_CEILING_MIN in deadman.env (default 660 = 11 h).
+#
+# Enable it when the box is fresh: a timer enabled on a box that has already
+# been up longer than OnBootSec fires at once.
+
+[Unit]
+Description=Dead-man's switch layer 1: terminate the instance 11 h after boot
+
+[Timer]
+OnBootSec=660min
+AccuracySec=1min
+Unit=comfy-deadman-ceiling.service
+
+[Install]
+WantedBy=timers.target

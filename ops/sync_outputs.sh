@@ -17,25 +17,24 @@
 # hammering the same destination concurrently.
 #
 # Usage:
-#   ops/sync_outputs.sh            # watch loop (default)
-#   ops/sync_outputs.sh --once     # single sync pass then exit (e.g. final
-#                                   # flush before a planned shutdown)
+#   ops/sync_outputs.sh                  # watch loop (default)
+#   ops/sync_outputs.sh --once           # single pass then exit; waits for a
+#                                         # running pass instead of skipping
+#   ops/sync_outputs.sh --once --state   # also copy a snapshot of the SQLite
+#                                         # database and the logs to
+#                                         # $SYNC_DEST/_state (final flush), so
+#                                         # `comfyctl report` works after the
+#                                         # box is gone (M12)
 
 set -euo pipefail
 
 # --------------------------------------------------------------------------
-# Configuration (override via environment; see ops/env.example)
+# Configuration (override via environment; see ops/env/*.env.example)
 
 SYNC_BACKEND="${SYNC_BACKEND:-rclone}"           # rclone | s3
-# Defaults to COMFY_OUTPUT_DIR -- THE single authoritative output-path
-# variable for this deployment (see ops/env.example's "shared: output path"
-# section and ops/launch_comfyui.sh, which passes the same value to ComfyUI
-# via --output-directory). Do not override SYNC_SRC and ComfyUI's output
-# directory independently: defaulting them separately (this script defaulted
-# to /opt/comfy-controller/output while ComfyUI defaulted to
-# <COMFYUI_DIR>/output = /opt/ComfyUI/output) was exactly the mismatch that
-# left outputs unsynced.
-SYNC_SRC="${SYNC_SRC:-${COMFY_OUTPUT_DIR:-/opt/comfy-controller/output}}"
+# COMFYCTL_COMFY_OUTPUT_DIR is the one output-path name: the controller reads
+# it, and ops/launch_comfyui.sh passes it to ComfyUI as --output-directory.
+SYNC_SRC="${SYNC_SRC:-${COMFYCTL_COMFY_OUTPUT_DIR:-/opt/comfy-controller/output}}"
 # rclone: "remote:bucket/prefix"   e.g. "r2:my-bucket/overnight-run"
 # s3:     "s3://bucket/prefix"
 SYNC_DEST="${SYNC_DEST:?set SYNC_DEST -- e.g. r2:my-bucket/prefix (rclone) or s3://my-bucket/prefix (s3)}"
@@ -46,12 +45,15 @@ SYNC_INTERVAL_S="${SYNC_INTERVAL_S:-30}"
 # the service user (`User=` in deploy/comfy-outputs-sync.service).
 SYNC_LOCK_FILE="${SYNC_LOCK_FILE:-/opt/comfy-controller/.comfy_sync/sync-outputs.lock}"
 SYNC_LOG_FILE="${SYNC_LOG_FILE:-/var/log/comfy-controller/sync-outputs.log}"
+SYNC_ONCE_WAIT_S="${SYNC_ONCE_WAIT_S:-300}"   # --once waits this long for a running pass
+COMFYCTL_DB_PATH="${COMFYCTL_DB_PATH:-/opt/comfy-controller/comfy_controller.db}"
 SYNC_RCLONE_EXTRA_ARGS="${SYNC_RCLONE_EXTRA_ARGS:-}"   # e.g. "--transfers=4"
 SYNC_S3_EXTRA_ARGS="${SYNC_S3_EXTRA_ARGS:-}"
 
 log() {
     mkdir -p "$(dirname "${SYNC_LOG_FILE}")" 2>/dev/null || true
-    printf '[sync_outputs] %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "${SYNC_LOG_FILE}" >&2
+    # `|| true`: an unwritable log file must never kill a sync (H3).
+    printf '[sync_outputs] %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "${SYNC_LOG_FILE}" >&2 || true
 }
 die() { log "FATAL: $*"; exit 1; }
 
@@ -65,20 +67,37 @@ esac
 
 # --------------------------------------------------------------------------
 
-sync_once() {
+copy_to() {  # copy_to <src dir> <dest>
     case "${SYNC_BACKEND}" in
         rclone)
             # shellcheck disable=SC2086 # intentional word-splitting of extra args
-            rclone copy "${SYNC_SRC}" "${SYNC_DEST}" \
+            rclone copy "$1" "$2" \
                 --create-empty-src-dirs=false \
                 ${SYNC_RCLONE_EXTRA_ARGS}
             ;;
         s3)
             # shellcheck disable=SC2086
-            aws s3 sync "${SYNC_SRC}" "${SYNC_DEST}" \
+            aws s3 sync "$1" "$2" \
                 ${SYNC_S3_EXTRA_ARGS}
             ;;
     esac
+}
+
+sync_once() { copy_to "${SYNC_SRC}" "${SYNC_DEST}"; }
+
+# A consistent copy of the live database (SQLite's backup API, safe while the
+# file is open) plus the logs, so the morning report survives the box.
+sync_state() {
+    snap="$(mktemp -d "${TMPDIR:-/tmp}/comfy-state.XXXXXX")" || { log "state snapshot skipped: no temp dir"; return 0; }
+    if [ -f "${COMFYCTL_DB_PATH}" ]; then
+        python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))' \
+            "${COMFYCTL_DB_PATH}" "${snap}/$(basename "${COMFYCTL_DB_PATH}")" \
+            || log "database snapshot failed: ${COMFYCTL_DB_PATH}"
+    fi
+    cp -r "$(dirname "${SYNC_LOG_FILE}")" "${snap}/logs" 2>/dev/null || true
+    # One folder per run, so the next night doesn't overwrite this one's record.
+    copy_to "${snap}" "${SYNC_DEST%/}/_state/$(date -u +%Y%m%dT%H%M%SZ)" || log "state sync failed"
+    rm -rf "${snap}"
 }
 
 sync_once_locked() {
@@ -87,12 +106,20 @@ sync_once_locked() {
         # Fixed FD (not the bash-4.1+ `{fd}` auto-allocation form) so this
         # also works under older bash on a minimal container image.
         exec 200>"${SYNC_LOCK_FILE}"
-        if ! flock -n 200; then
-            log "another sync is already in flight (lock: ${SYNC_LOCK_FILE}), skipping this pass"
-            return 0
+        # The watch loop skips a pass if one is running; --once (the final
+        # flush) waits for it instead, or the last outputs never leave (M12).
+        if [ "${ONCE}" = 1 ]; then lock_args=(-w "${SYNC_ONCE_WAIT_S}"); else lock_args=(-n); fi
+        if ! flock "${lock_args[@]}" 200; then
+            log "another sync is already in flight (lock: ${SYNC_LOCK_FILE})"
+            # The final flush syncs anyway: overlapping copies are safe, and the
+            # box is about to be deleted.
+            [ "${ONCE}" = 1 ] || return 0
         fi
-        sync_once
+        # Keep sync_once's status: callers use `||`, which turns off set -e here.
+        rc=0
+        sync_once || rc=$?
         flock -u 200
+        return "${rc}"
     else
         # flock not available (e.g. minimal container image): fall back to
         # running unlocked. rclone/aws are safe to overlap; this just risks
@@ -103,12 +130,25 @@ sync_once_locked() {
 
 # --------------------------------------------------------------------------
 
+ONCE=0
+STATE=0
+for arg in "$@"; do
+    case "${arg}" in
+        --once)  ONCE=1 ;;
+        --state) STATE=1 ;;
+        *)       die "unknown argument: ${arg} (want --once and/or --state)" ;;
+    esac
+done
+
 log "starting: backend=${SYNC_BACKEND} src=${SYNC_SRC} dest=${SYNC_DEST}"
 
-if [ "${1:-}" = "--once" ]; then
-    sync_once_locked
+if [ "${ONCE}" = 1 ]; then
+    rc=0
+    sync_once_locked || { rc=1; log "outputs pass failed"; }
+    # Snapshot the database even when an output copy failed.
+    if [ "${STATE}" = 1 ]; then sync_state; fi
     log "single pass complete"
-    exit 0
+    exit "${rc}"
 fi
 
 trap 'log "stopping watch loop"; exit 0' TERM INT

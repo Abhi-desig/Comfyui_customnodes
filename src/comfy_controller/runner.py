@@ -3,7 +3,7 @@
 This is the one place that knows about every port at once (`ComfyPort`,
 `StorePort`, `JudgePort`, `SupervisorPort`, `NotifierPort`) plus the pure
 core logic (`ErrorClassifier`, `RetryPolicy`, `CircuitBreaker`,
-`GlobalBreaker`, `SequenceRepairPlanner`). Everything it depends on is
+`SequenceRepairPlanner`). Everything it depends on is
 frozen/Wave-1; this file only *orchestrates*.
 
 Concurrency model: N worker coroutines each loop `claim_next -> process`.
@@ -32,9 +32,9 @@ from typing import Any, Callable
 
 import structlog
 
-from .adapters.comfy_http import ComfyValidationError, graph_hash, patch_graph
+from .adapters.comfy_http import ComfyValidationError, graph_hash, outcome_from_history, patch_graph
 from .adapters.frame_consistency import FrameConsistencyChecker
-from .core.policy import CircuitBreaker, ErrorClassifier, GlobalBreaker, RetryPolicy, DEFAULT_CLASSIFIER
+from .core.policy import CircuitBreaker, ErrorClassifier, RetryPolicy, DEFAULT_CLASSIFIER
 from .core.sequence import QCCompare, RegenerateFrame, SequenceRepairPlanner
 from .models import (
     Asset,
@@ -213,36 +213,11 @@ def read_all_records(store: object) -> list[AssetRecord]:
     return [row_to_record(r) for r in rows]
 
 
-def _outcome_from_history(prompt_id: str, entry: dict[str, Any]) -> JobOutcome:
-    """Minimal, adapter-agnostic reading of a `/history` entry -- the same
-    wire shape every `ComfyPort` implementation deals in. Deliberately not
-    imported from `ComfyHTTP` (that parsing is a private method there);
-    duplicating ~10 lines here is cheaper than reaching into another
-    adapter's internals for something this small."""
-    status = entry.get("status") or {}
-    outputs = entry.get("outputs") or {}
-    paths: list[str] = []
-    for node_output in outputs.values():
-        for image in node_output.get("images", []) or []:
-            subfolder = image.get("subfolder") or ""
-            filename = image.get("filename", "")
-            paths.append(f"{subfolder}/{filename}" if subfolder else filename)
-    if status.get("status_str") == "success":
-        return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=paths)
-    return JobOutcome(
-        prompt_id=prompt_id,
-        succeeded=False,
-        output_paths=paths,
-        error=ExecutionError(prompt_id=prompt_id, exception_message="execution failed (from history)"),
-    )
-
-
 def _apply_qc_fix(
     graph: dict[str, Any],
     fix: FixProposal,
     *,
     asset: Asset,
-    job_key: str,
     seed: int | None,
     rng: random.Random,
 ) -> tuple[dict[str, Any], int | None]:
@@ -252,11 +227,12 @@ def _apply_qc_fix(
     filename_prefix -- it has no notion of steps/strength/named prompt slots.
     Rather than extend a frozen file, the extra mutations are applied here,
     directly on the deep copy `patch_graph` already returns (so the cached
-    original graph is never touched either way).
+    original graph is never touched either way). `ComfyPort.submit` sets
+    filename_prefix from the job_key itself.
     """
     prompt_text = asset.inputs.get("prompt") if isinstance(asset.inputs, dict) else None
     new_seed = rng.getrandbits(32) if fix.action == "reseed" else seed
-    patched = patch_graph(graph, seed=new_seed, prompt_text=prompt_text, filename_prefix=job_key)
+    patched = patch_graph(graph, seed=new_seed, prompt_text=prompt_text)
 
     if fix.action in ("adjust_steps", "adjust_strength") and fix.delta is not None:
         node = next(
@@ -311,7 +287,6 @@ class BatchRunner:
         notifier: NotifierPort,
         config: RunnerConfig | None = None,
         breaker: CircuitBreaker | None = None,
-        global_breaker: GlobalBreaker | None = None,
         retry_policy: RetryPolicy | None = None,
         classifier: ErrorClassifier | None = None,
         seq_planner: SequenceRepairPlanner | None = None,
@@ -329,7 +304,6 @@ class BatchRunner:
         self.config = config or RunnerConfig()
 
         self.breaker = breaker or CircuitBreaker(now=clock)
-        self.global_breaker = global_breaker or GlobalBreaker(now=clock)
         self.retry_policy = retry_policy or RetryPolicy()
         self.classifier = classifier or DEFAULT_CLASSIFIER
         self.seq_planner = seq_planner or SequenceRepairPlanner()
@@ -356,7 +330,6 @@ class BatchRunner:
         self._total = 0
         self._done_count = 0
         self._milestones_hit: set[float] = set()
-        self._jobs_since_start = 0
         self._gpu_seconds = 0.0
         self._start_time = 0.0
         self._last_progress_at = 0.0
@@ -368,12 +341,30 @@ class BatchRunner:
         # the write) so the very first worker-loop iteration always writes
         # immediately rather than waiting a full `heartbeat_interval_s`.
         self._last_heartbeat_write_at = float("-inf")
+        self._last_worker_checkpoint_at = clock()
         self._heartbeat_iteration = 0
         self._heartbeat_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ run()
 
-    async def run(self, assets: list[Asset] | None = None) -> None:
+    def request_stop(self) -> None:
+        """SIGTERM: stop claiming, hand in-progress assets back, then return."""
+        self._stop_event.set()
+
+    async def run(self, assets: list[Asset] | None = None) -> bool:
+        """Returns True when every asset reached a final state, False when the
+        run stopped early (budget, restart limit, stop request)."""
+        # Reset first, so a stop request during load/reconcile below still counts.
+        self._stop_event.clear()
+        start = getattr(self.supervisor, "start", None)
+        if start is not None:
+            try:
+                await start()  # launch our ComfyUI (if we own it) and wait until it answers
+            except Exception as exc:  # noqa: BLE001
+                # Halt, alerted (exit 3): a crash would make systemd retry this all night.
+                log.exception("comfyui_start_failed")
+                await self._safe_notify(self.notifier.alert, "ComfyUI did not start", f"{type(exc).__name__}: {exc}")
+                return False
         if assets:
             await self.store.load_batch(assets)
 
@@ -388,9 +379,7 @@ class BatchRunner:
         self._start_time = self._clock()
         self._last_progress_at = self._start_time
         self._stall_alerted = False
-        self._jobs_since_start = 0
         self._gpu_seconds = 0.0
-        self._stop_event = asyncio.Event()
 
         await self._safe_notify(self.notifier.batch_started, self._total)
 
@@ -433,6 +422,7 @@ class BatchRunner:
         # timer exists for the *wedged-but-still-running* case; a clean exit
         # is handled deliberately, not left for that timer to eventually
         # notice.
+        return all(state.is_terminal for state, count in final_summary.items() if count)
 
     # -------------------------------------------------------------- workers
 
@@ -450,13 +440,6 @@ class BatchRunner:
                 await self._safe_notify(self.notifier.alert, "Budget exceeded", reason)
                 self._stop_event.set()
                 return
-            if self.global_breaker.is_tripped():
-                await self._safe_notify(
-                    self.notifier.alert, "Batch stopped", self.global_breaker.reason or "global breaker tripped"
-                )
-                self._stop_event.set()
-                return
-
             record = await self.store.claim_next(job_key_fn=self._job_key_fn)
             if record is None:
                 summary = await self.store.summary()
@@ -493,9 +476,6 @@ class BatchRunner:
                         ),
                     )
                 await self._mark_progress_and_check_milestones()
-
-            async with self._stats_lock:
-                self._jobs_since_start += 1
 
     # --------------------------------------------------------------- job_key
 
@@ -592,7 +572,7 @@ class BatchRunner:
                 return
 
             job_key = record.job_key if qc_round == 0 else f"{record.job_key}_qc{qc_round}"
-            patched, seed = _apply_qc_fix(graph, fix, asset=asset, job_key=job_key, seed=seed, rng=self._rng)
+            patched, seed = _apply_qc_fix(graph, fix, asset=asset, seed=seed, rng=self._rng)
 
             t0 = self._clock()
             try:
@@ -607,16 +587,9 @@ class BatchRunner:
                 return
 
             await self.store.record_submission(asset.id, prompt_id)
-            try:
-                outcome = await self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
-            except asyncio.TimeoutError:
-                outcome = JobOutcome(
-                    prompt_id=prompt_id,
-                    succeeded=False,
-                    error=ExecutionError(
-                        prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
-                    ),
-                )
+            outcome = await self._await_outcome(asset, prompt_id)
+            if outcome is None:  # run stopped; claim handed back
+                return
             async with self._stats_lock:
                 self._gpu_seconds += self._clock() - t0
             # Checkpoint: the submit/poll round-trip just completed, so this
@@ -662,6 +635,49 @@ class BatchRunner:
 
             fix = verdict.fix
             qc_round += 1
+
+    async def _await_outcome(self, asset: Asset, prompt_id: str) -> JobOutcome | None:
+        """A timeout becomes a TEMPORARY failure, after making sure the job can
+        no longer run (interrupted if running, dropped if queued), so a retry
+        never runs it twice.
+
+        A stop (SIGTERM, a supervisor hold or crash) ends the wait at once:
+        the job is stopped, the claim handed back, and None returned. Waiting
+        out the timeout instead would let the heartbeat go stale and the
+        dead-man's switch kill the box before the final sync.
+        """
+        wait = asyncio.ensure_future(
+            self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
+        )
+        stop = asyncio.ensure_future(self._stop_event.wait())
+        try:
+            await asyncio.wait({wait, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            if not wait.done():
+                wait.cancel()
+        if not wait.done() or wait.cancelled():
+            await self._stop_job(prompt_id)
+            await self._yield_claim_for_halt(asset, "stop requested", where="await_outcome", detail=prompt_id)
+            return None
+        try:
+            return wait.result()
+        except asyncio.TimeoutError:
+            await self._stop_job(prompt_id)
+            return JobOutcome(
+                prompt_id=prompt_id,
+                succeeded=False,
+                error=ExecutionError(
+                    prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
+                ),
+            )
+
+    async def _stop_job(self, prompt_id: str) -> None:
+        try:
+            # Bounded: ComfyUI may be the thing that is down.
+            await asyncio.wait_for(self.comfy.interrupt(prompt_id), timeout=5.0)
+        except Exception:  # noqa: BLE001 - best effort; a retry or the next run goes ahead either way
+            log.warning("interrupt_failed", prompt_id=prompt_id, exc_info=True)
 
     async def _handle_execution_failure(self, record: AssetRecord, outcome: JobOutcome, partition: str) -> None:
         asset = record.asset
@@ -722,7 +738,7 @@ class BatchRunner:
         """Turn one ComfyUI-reported output path into a path on this machine.
 
         ComfyUI reports outputs as `subfolder/filename` RELATIVE TO ITS OWN
-        OUTPUT DIRECTORY (see `ComfyHTTP._extract_output_paths`). Handing that
+        OUTPUT DIRECTORY (see `comfy_http._extract_output_paths`). Handing that
         string straight to `Path()` resolves it against the *controller's* CWD
         instead, where nothing exists -- which made `prefilter.evaluate`'s
         `Image.open` raise `FileNotFoundError` for every asset, an error class
@@ -855,11 +871,12 @@ class BatchRunner:
 
         async def generate_frame(i: int) -> bool:
             """Returns True on success; on a hard execution failure, finalises
-            the whole sequence's terminal state and returns False."""
+            the whole sequence's terminal state and returns False (also False
+            when the run was stopped and the claim handed back)."""
             job_key = f"{record.job_key}_f{i}_{attempt_counts.get(i, 0)}"
             seed = (asset.seed or 0) + i
             fix = FixProposal(action="none")
-            patched, _ = _apply_qc_fix(graph, fix, asset=asset, job_key=job_key, seed=seed, rng=self._rng)
+            patched, _ = _apply_qc_fix(graph, fix, asset=asset, seed=seed, rng=self._rng)
             try:
                 prompt_id = await self.comfy.submit(patched, job_key)
             except ComfyValidationError as exc:
@@ -886,7 +903,9 @@ class BatchRunner:
                 return await handle_frame_failure(i, error)
 
             await self.store.record_submission(asset.id, prompt_id)
-            outcome = await self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
+            outcome = await self._await_outcome(asset, prompt_id)
+            if outcome is None:  # run stopped; claim handed back
+                return False
             # Same checkpoint as _process_single: one frame's submit/poll
             # round-trip just completed, so this worker is still alive even
             # mid-sequence. See _maybe_touch_heartbeat.
@@ -1101,8 +1120,8 @@ class BatchRunner:
             return
 
         if asset.kind is AssetKind.SEQUENCE:
-            # Frames depend on their predecessor -- partial progress can't be
-            # trusted, so the whole sequence reruns from scratch.
+            # Which frames finished before the crash isn't recorded per frame,
+            # so the whole sequence reruns from scratch.
             await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0)
             return
 
@@ -1110,7 +1129,7 @@ class BatchRunner:
         if rec.comfy_prompt_id:
             entry = await self._probe_history(rec.comfy_prompt_id)
             if entry is not None:
-                found = _outcome_from_history(rec.comfy_prompt_id, entry)
+                found = outcome_from_history(rec.comfy_prompt_id, entry)
 
         if found is None and rec.job_key and self.config.comfy_output_dir is not None:
             matches = self._reconcile_outputs_on_disk(rec.job_key, self.config.comfy_output_dir)
@@ -1209,6 +1228,17 @@ class BatchRunner:
     # ---------------------------------------------------------- supervision
 
     async def _supervisor_loop(self) -> None:
+        # If this task dies nothing watches ComfyUI any more: say so and stop the run.
+        try:
+            await self._supervise()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("supervisor_loop_crashed")
+            await self._safe_notify(
+                self.notifier.alert, "Supervisor crashed", f"{type(exc).__name__}: {exc}; stopping the run"
+            )
+            self._stop_event.set()
+
+    async def _supervise(self) -> None:
         prior_restarts = getattr(self.supervisor, "restart_count", 0)
         while not self._stop_event.is_set():
             await self._sleep(self.config.tick_interval_s)
@@ -1222,9 +1252,15 @@ class BatchRunner:
                 log.exception("supervisor_tick_failed")
                 continue
 
+            # H7: while every worker waits on one long job (ComfyUI runs one at
+            # a time), no worker checkpoint fires. A healthy or busy ComfyUI
+            # means the run is alive, so keep the heartbeat fresh -- bounded by
+            # the last worker checkpoint, so a truly stuck run still goes stale.
+            if getattr(verdict, "value", verdict) in ("healthy", "busy"):
+                await self._maybe_touch_heartbeat(from_worker=False)
+
             current_restarts = getattr(self.supervisor, "restart_count", prior_restarts)
             if current_restarts > prior_restarts:
-                self.global_breaker.record_crash()
                 await self._safe_notify(
                     self.notifier.alert, "ComfyUI restarted",
                     f"verdict={getattr(verdict, 'value', verdict)} restart#{current_restarts}",
@@ -1233,14 +1269,13 @@ class BatchRunner:
 
             if getattr(self.supervisor, "held", False):
                 await self._safe_notify(
-                    self.notifier.alert, "Restart intensity ceiling hit",
-                    "ComfyUI supervisor is holding; stopping the run for operator intervention.",
+                    self.notifier.alert, "ComfyUI supervisor holding",
+                    "Restart limit hit or a relaunch failed; stopping the run for operator intervention.",
                 )
                 self._stop_event.set()
                 return
 
             async with self._stats_lock:
-                jobs = self._jobs_since_start
                 stalled = (not self._stall_alerted) and (self._clock() - self._last_progress_at > self.config.stall_alert_s)
                 if stalled:
                     self._stall_alerted = True
@@ -1250,13 +1285,9 @@ class BatchRunner:
                     f"no asset has finished in over {self.config.stall_alert_s:.0f}s",
                 )
 
-            recycled = await self.supervisor.maybe_recycle(jobs)
-            if recycled:
-                await self._safe_notify(self.notifier.alert, "Proactive recycle", f"restarted after {jobs} jobs")
-
     # ----------------------------------------------------------- heartbeat
 
-    async def _maybe_touch_heartbeat(self) -> None:
+    async def _maybe_touch_heartbeat(self, *, from_worker: bool = True) -> None:
         """Refresh `RunnerConfig.heartbeat_file`'s mtime, throttled to at most
         once per `heartbeat_interval_s`.
 
@@ -1287,6 +1318,13 @@ class BatchRunner:
         if path is None:
             return
         now = self._clock()
+        if from_worker:
+            self._last_worker_checkpoint_at = now
+        elif now - self._last_worker_checkpoint_at > self.config.await_outcome_timeout_s + 600:
+            # The supervisor only vouches for workers that are inside one job's
+            # timeout (plus slack); past that they are stuck, and the heartbeat
+            # must go stale so the dead-man's switch acts.
+            return
         async with self._heartbeat_lock:
             if now - self._last_heartbeat_write_at < self.config.heartbeat_interval_s:
                 return

@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+
+  ops:
+    # ubuntu-24.04 ships systemd 255, which has --recursive-errors (needs >= 250).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -x ops/*.sh
+      - name: systemd-analyze verify
+        run: |
+          # The units point at the install paths; give verify something to find there.
+          sudo mkdir -p /opt/comfy-controller/.venv/bin
+          sudo cp -r ops /opt/comfy-controller/
+          sudo install -m 0755 /dev/null /opt/comfy-controller/.venv/bin/comfyctl
+          sudo useradd --system comfy || true
+          systemd-analyze verify --recursive-errors=no deploy/*.service deploy/*.timer
