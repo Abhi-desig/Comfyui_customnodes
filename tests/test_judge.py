@@ -45,6 +45,7 @@ from comfy_controller.adapters.claude_judge import (
     CostTracker,
     RubricCheck,
     RubricConfig,
+    TWO_TIER_RULE,
     _SEND_AS,
     _encode_image_block,
     _is_spot_checked,
@@ -773,7 +774,7 @@ def _rubric_file(folder: Path, **result: Any) -> Path:
         },
     }))
     rows = {c.name: _PROVEN for c in CHECKS if c.required}
-    approved = {"model": CHEAP, "second_model": TOP, "votes": 3, "target_miss_rate": 0.15, "checks": rows, "rubric_hash": calibration.rubric_hash(RubricConfig.from_yaml(path))}
+    approved = {"model": CHEAP, "second_model": TOP, "rule": TWO_TIER_RULE, "votes": 3, "target_miss_rate": 0.15, "checks": rows, "rubric_hash": calibration.rubric_hash(RubricConfig.from_yaml(path))}
     (folder / "judge_calibration.yaml").write_text(yaml.safe_dump({**approved, **result}))
     return path
 
@@ -809,12 +810,11 @@ async def test_an_image_the_cheap_model_passes_never_reaches_the_top_model(clean
 
 
 @pytest.mark.parametrize("cheap_fails", [1, 2, 3])
-async def test_the_top_model_decides_only_the_checks_in_doubt(
+async def test_after_one_fail_vote_the_top_model_judges_the_whole_image(
     asset: Asset, clean_image: Path, tmp_path: Path, cheap_fails: int
 ) -> None:
     cheap = [with_failure("anatomy_correct")] * cheap_fails + [all_pass()] * (3 - cheap_fails)
-    answer = with_failure("subject_present")  # a check the cheap model settled: this doesn't count
-    judge, messages = _two_tier_judge(_rubric_file(tmp_path), cheap, [answer] * 3)
+    judge, messages = _two_tier_judge(_rubric_file(tmp_path), cheap, [all_pass()] * 3)
     verdict = await judge.judge(asset, [clean_image])
 
     assert verdict.passed
@@ -824,6 +824,12 @@ async def test_the_top_model_decides_only_the_checks_in_doubt(
     assert {**second, "model": CHEAP} == first  # calibration measured this question, so no other is asked
     assert judge.cost.calls == 6
     assert judge.cost.total_usd == pytest.approx(3 * (1000 * 7 + 200 * 35 + 800 * 0.7) / 1e6)
+
+
+async def test_a_failure_only_the_top_model_sees_counts(asset: Asset, clean_image: Path, tmp_path: Path) -> None:
+    cheap, top = [with_failure("anatomy_correct")] * 3, [with_failure("subject_present")] * 3
+    judge, _ = _two_tier_judge(_rubric_file(tmp_path), cheap, top)
+    assert (await judge.judge(asset, [clean_image])).failed_checks == ["subject_present"]
 
 
 async def test_the_top_model_can_confirm_the_failure(asset: Asset, clean_image: Path, tmp_path: Path) -> None:
@@ -931,6 +937,8 @@ async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
     [
         ({"rubric_hash": "0123456789abcdef"}, "the rubric has changed"),
         ({"votes": 1}, "measured 1 votes"),
+        ({"rule": None}, "another way for the two models to work together"),
+        ({"rule": "an older one"}, "another way for the two models to work together"),
         ({"checks": {"subject_present": _PROVEN}}, "don't prove claude-sonnet-5 on anatomy_correct"),
         (_with_anatomy({"human_failures": 9, "missed": 0}), "on anatomy_correct"),
         (_with_anatomy({"human_failures": 25, "missed": 25, "miss_rate_95": [0.0, 0.1332]}), "on anatomy_correct"),

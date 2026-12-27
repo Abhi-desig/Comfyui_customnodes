@@ -274,7 +274,7 @@ def test_one_fail_vote_is_enough_to_catch_an_image(tmp_path: Path, capsys: pytes
 
     result = yaml.safe_load(s.out.read_text())
     assert (result["model"], result["second_model"]) == (CHEAP, DEAR)
-    assert f"what it fails, {DEAR} answers again" in capsys.readouterr().out
+    assert f"any image it fails, {DEAR} judges again" in capsys.readouterr().out
 
 
 def test_a_catch_the_second_model_overrules_is_a_miss(tmp_path: Path) -> None:
@@ -347,20 +347,20 @@ def test_a_refusal_cannot_save_a_disproved_approval(tmp_path: Path, dear_is_blin
         assert yaml.safe_load(s.out.read_text())["model"] == DEAR
 
 
-def test_a_gap_in_the_second_model_does_not_undo_a_certain_miss(tmp_path: Path) -> None:
-    """CHEAP passes every bad subject but objects to the anatomy there, so DEAR is asked and
-    refuses. Whatever DEAR would say about the anatomy, the subject has passed."""
+def test_the_second_model_decides_the_whole_image(tmp_path: Path) -> None:
+    """CHEAP passes every bad subject but objects to the anatomy there. DEAR then sees both."""
     s = Setup(tmp_path)
-    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
-    client = FakeClient(s.truth, refuse_after={DEAR: 0})
+    client = FakeClient(s.truth)
     client.sees = {CHEAP: {
         k: {"subject_present": True, "anatomy_correct": labels["anatomy_correct"] and labels["subject_present"]}
         for k, labels in s.truth.items()
     }}
 
-    assert s.run(client, "--yes") == 1
+    assert s.run(client, "--yes") == 0
 
-    assert not s.out.exists()
+    result = yaml.safe_load(s.out.read_text())
+    assert (result["model"], result["checks"]["subject_present"]["missed"]) == (CHEAP, 0)
+    assert RubricConfig.from_yaml(s.rubric).first_tier_model == CHEAP
 
 
 def test_an_approval_survives_answers_that_could_still_support_it(tmp_path: Path) -> None:

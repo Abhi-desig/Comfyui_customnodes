@@ -28,7 +28,7 @@ import yaml
 from PIL import Image
 
 from .adapters import prefilter
-from .adapters.claude_judge import ClaudeJudge, CostTracker, RubricConfig, build_client, rubric_hash
+from .adapters.claude_judge import TWO_TIER_RULE, ClaudeJudge, CostTracker, RubricConfig, build_client, rubric_hash
 from .config import ConfigError
 from .models import Asset
 from .ports import JudgeUnavailable
@@ -193,17 +193,6 @@ def failures_needed(target: float) -> int:
     return math.floor(_Z95**2 * (1 / target - 1)) + 1
 
 
-def would_pass(check: str, first: list[Vote], second: list[Vote] | None) -> bool:
-    """What a run would do with this check. `second` is None when one model decides alone:
-    then the majority counts. With two (see ClaudeJudge.judge), the first model passes a
-    check only if all its votes do; otherwise the second model's majority decides."""
-    if second is not None:
-        if all(v[check] for v in first):
-            return True
-        first = second
-    return sum(v[check] for v in first) > len(first) / 2
-
-
 def measure(check: str, answers: list[tuple[LabelledImage, Vote]]) -> dict[str, int]:
     """What a run would pass against the human label, for one check."""
     judged = [(image.labels[check], passed[check]) for image, passed in answers]
@@ -263,7 +252,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         print(f"{len(left_out)} images left out, because the free pre-check rejects them first: {', '.join(left_out)}")
     if rubric.model not in models and any(rubric.votes_first(m) for m in models):
         models.append(rubric.model)
-        print(f"{rubric.model} is included too: in a real run it answers again whatever a cheaper model fails.")
+        print(f"{rubric.model} is included too: in a real run it judges again whatever a cheaper model fails.")
     models.sort(key=lambda m: sum(call_cost(rubric, m, i) for i in images))
     for check in checks:
         failed = sum(not i.labels[check] for i in images)
@@ -308,15 +297,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
         for i in images:
             first = votes[i.key, model, version][:n]
             second = votes[i.key, second_model, version][:n] if second_model else None
-            # The second model is only needed where the first one failed something.
+            # As in ClaudeJudge.judge: one "fail" vote, and the second model decides the whole image.
             second_needed = second is not None and not all(all(v.values()) for v in first)
             if all(i.labels.values()):
                 good += 1
                 good_sent_on += second_needed and len(first) == n
-            # The best a missing answer can still do is agree with the person, but what every
-            # vote of the first model passed stays passed, whatever the second one says.
-            settled = {c: True for c in asked.required_check_names if len(first) == n and all(v[c] for v in first)}
-            passed = i.labels | settled | by_code[i.key]
+            passed = i.labels | by_code[i.key]  # the best a missing answer can still do is agree with the person
             if len(first) < n:
                 unanswered.append(i.path.name)
                 silent.add(model)
@@ -324,13 +310,14 @@ def run(args: argparse.Namespace, client: Any) -> int:
                 unanswered.append(i.path.name)
                 silent.add(second_model)
             else:
-                passed = {c: would_pass(c, first, second) for c in asked.required_check_names} | by_code[i.key]
+                deciding = second if second_needed else first
+                passed = {c: sum(v[c] for v in deciding) > n / 2 for c in asked.required_check_names} | by_code[i.key]
                 answers.append((i, passed))
             best_case.append((i, passed))
         rows = {check: measure(check, answers) for check in checks}
         print(f"\n{model}: {len(answers)} of {len(images)} images answered")
         if second_model:
-            print(f"  (what it fails, {second_model} answers again, as in a real run)")
+            print(f"  (any image it fails, {second_model} judges again, as in a real run)")
         print(f"  {'check':24}{'bad images missed':24}{'good images rejected':24}result")
         for check, r in rows.items():
             missed = _cell(r["missed"], r["human_failures"])
@@ -396,6 +383,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
     result = {
         "model": model,
         "second_model": second_model,
+        "rule": TWO_TIER_RULE,
         "votes": n,
         "target_miss_rate": args.target,
         "images": count,

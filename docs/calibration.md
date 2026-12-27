@@ -71,10 +71,11 @@ Each model answers as many times per image as `self_consistency.n` in the
 rubric says (3). What counts is what a real run would do with those answers:
 
 - **The rubric's `model`** decides alone, by majority.
-- **A cheaper model** votes first. An image passes a check if all its votes
-  are "pass". If any is "fail", the rubric's `model` answers that check again
-  and its majority decides. So a bad image is missed when the cheaper model
-  never objects, or when it does and the rubric's `model` overrules it.
+- **A cheaper model** votes first. If all its votes on every required check
+  are "pass", the image passes. If any is "fail", the rubric's `model` judges
+  the whole image again and its majority decides every check. So a bad image is
+  missed when the cheaper model never objects to anything, or when it does and
+  the rubric's `model` overrules it.
 
 A real run is a little stricter: when the deciding model's votes are split,
 the image goes to a person instead of passing.
@@ -156,10 +157,9 @@ start. For each image:
 
 1. The cheaper model answers every check, three times as usual.
 2. If all its answers on the required checks are "pass", the image passes.
-3. If any answer is "fail", the rubric's `model` is asked the same questions,
-   also three times. Its answer decides the checks the cheaper model failed;
-   the others keep their pass. So the cheaper model can't reject an image by
-   itself.
+3. If any answer is "fail", the rubric's `model` judges the whole image again,
+   also three times, and only its answers count. So the cheaper model can't
+   reject an image by itself.
 4. If the cheaper model gives no usable answer, the rubric's `model` judges the
    whole image, as it does without calibration.
 
@@ -190,7 +190,8 @@ the rubric has changed since, or its `model`: calibrate again.
 
 ```yaml
 model: claude-sonnet-5
-second_model: claude-opus-5       # answers again what the first one fails; empty if `model` judges alone
+second_model: claude-opus-5       # judges again what the first one fails; empty if `model` judges alone
+rule: 'any fail vote of model: second_model decides every check'
 votes: 3                          # answers per image, majority counts
 target_miss_rate: 0.15
 images: 200                       # labelled images this model answered
@@ -207,6 +208,10 @@ rubric_hash: 66ea07d5a819b8dd     # fingerprint of what the judge was asked
 The judge works out the miss rates from these counts itself. It ignores a file
 that is damaged, incomplete or doesn't prove what it claims, and the log says
 `judge.calibration_ignored`.
+
+`rule` says how the two models work together. If a later version changes that,
+the file stops counting: calibrate again, which is free while the saved answers
+still count.
 
 If `rubric_hash` no longer matches, the file is out of date and the judge
 ignores it: calibrate again. The hash covers everything sent to the judge

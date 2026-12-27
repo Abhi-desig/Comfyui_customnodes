@@ -71,8 +71,8 @@
 
 # `model` judges every image, until docs/calibration.md's command has proved a
 # cheaper model good enough and saved `judge_calibration.yaml` next to this
-# file. From then on that model votes first, and `model` only answers the
-# required checks that got a "fail", plus a spot check: a fixed 5% of the images
+# file. From then on that model votes first, and `model` only judges the images
+# where a required check got a "fail", plus a spot check: a fixed 5% of the images
 # the cheaper model passes. If the two disagree there, the image is parked for a
 # person and the log says `judge.spot_check_disagreed`; more than a few of those
 # mean it is time to calibrate again. Delete that file to switch this off; it is

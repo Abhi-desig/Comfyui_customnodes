@@ -20,8 +20,8 @@ rationale, this is the short version):
      every trigger listed in `_call_once()`.
   8. Cost accounting via `CostTracker`.
   9. Two tiers, only once calibration has proved a cheaper model good enough
-     (`_calibrated_model()`): that model votes first, and `model` answers again
-     every required check that got even one "fail". `model` also checks a fixed
+     (`_calibrated_model()`): that model votes first, and `model` judges the image
+     again if any required check got even one "fail". `model` also checks a fixed
      5% of what the first model passes, so a drop in its quality shows up.
 
 QCVerdict.passed (in models.py) is an unconditional AND over every entry, and
@@ -80,6 +80,10 @@ _NO_BRIEF = (
 _MAX_CALL_S = 600.0
 
 SPOT_CHECK_PERCENT = 5
+
+# Saved with an approval, whose numbers are only true for this rule. Change the text
+# whenever judge() combines the two models differently: old approvals then stop counting.
+TWO_TIER_RULE = "any fail vote of model: second_model decides every check"
 
 _FIX_ACTIONS_WITH_DELTA = {"adjust_steps", "adjust_strength"}
 
@@ -224,6 +228,7 @@ class _Approval(BaseModel, strict=True):
     model: str
     second_model: str | None
     votes: int
+    rule: str | None = None  # None: from before there was more than one
     target_miss_rate: float = Field(gt=0, lt=1, allow_inf_nan=False)
     checks: dict[str, _Counts]
     rubric_hash: str  # written last, so a file that was cut off never has it
@@ -255,6 +260,8 @@ def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
             problem = "the rubric has changed since"
         elif found.votes != rubric.self_consistency_n:
             problem = f"it measured {found.votes} votes per image, the rubric asks for {rubric.self_consistency_n}"
+        elif found.rule != TWO_TIER_RULE:
+            problem = "it measured another way for the two models to work together"
         elif unproven:
             problem = f"its own numbers don't prove {model} on {', '.join(unproven)}"
         elif not _has_price(rubric.pricing, model):
@@ -485,19 +492,13 @@ class ClaudeJudge:
             except JudgeUnavailable as exc:
                 log.warning("judge.first_tier_unavailable", asset_id=asset.id, model=first_tier, error=str(exc))
             else:
-                # One "fail" is enough, so this can't be empty when Claude's answers are about to fail the image.
-                doubted = frozenset(
-                    c.name for s in samples for c in s.checks if not c.passed and c.name in self._asked_required
-                )
-                if not doubted:
+                # One "fail" is enough for the top model to judge the whole image, below.
+                if all(c.passed for s in samples for c in s.checks if c.name in self._asked_required):
                     verdict = self._combine(samples)
                     if not (verdict.passed and _is_spot_checked(asset.id)):
                         return verdict
                     second = self._combine(await self._votes(asset, images, top, measured, deadline))
                     return self._compare_spot_check(asset, second)
-                # `_combine` refuses a verdict with a required check nobody answered, so carry over the settled ones.
-                settled = [c for s in samples for c in s.checks if c.name not in doubted]
-                return self._combine(await self._votes(asset, images, top, settled, deadline, only=doubted))
 
         return self._combine(await self._votes(asset, images, top, measured, deadline))
 
@@ -520,15 +521,11 @@ class ClaudeJudge:
         asset: Asset,
         images: list[dict[str, Any]],
         model: str,
-        known: list[CheckResult],
+        measured: list[CheckResult],
         deadline: float,
-        *,
-        only: frozenset[str] = frozenset(),
     ) -> list[QCVerdict]:
-        """A majority or more of `model`'s votes. It is always asked every check, because that is
-        what calibration measured, but only its answers on `only` are kept (empty = all).
-        `known` results are added to each vote."""
-        kept = only or frozenset(c.name for c in self._asked)
+        """A majority or more of `model`'s votes, each with code's `measured` results added."""
+        asked = {c.name for c in self._asked}
         content = self._user_content(asset, images)
         n = max(1, self._config.self_consistency_n)
 
@@ -546,7 +543,7 @@ class ClaudeJudge:
             raise JudgeUnavailable(f"judge gave an unreadable reply: {errors[0]!r}") from errors[0]
         if errors:
             log.warning("judge.votes_lost", asset_id=asset.id, lost=len(errors), of=n, first_error=repr(errors[0]))
-        return [s.model_copy(update={"checks": [c for c in s.checks if c.name in kept] + known}) for s in samples]
+        return [s.model_copy(update={"checks": [c for c in s.checks if c.name in asked] + measured}) for s in samples]
 
     # ------------------------------------------------------------------- one call
 
