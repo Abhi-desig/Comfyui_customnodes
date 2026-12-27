@@ -303,6 +303,18 @@ def test_a_model_that_sends_too_many_good_images_on_saves_nothing(
     assert ("NOT WORTH IT" in out) == (chosen == DEAR)
 
 
+def test_the_spot_check_counts_as_a_cost(tmp_path: Path) -> None:
+    """CHEAP costs 40% of DEAR and sends 58.3% on: 98.3% together, but 100.4% with the spot check."""
+    s = Setup(tmp_path, clean=12)
+    client = FakeClient(s.truth)
+    clean = [k for k, labels in s.truth.items() if all(labels.values())]
+    client.sees = {CHEAP: {**s.truth, **{k: dict.fromkeys(CHECKS, False) for k in clean[:7]}}}
+
+    assert s.run(client, "--yes") == 0
+
+    assert yaml.safe_load(s.out.read_text())["model"] == DEAR
+
+
 def test_without_good_images_a_cheaper_model_is_not_approved(tmp_path: Path) -> None:
     s = Setup(tmp_path, clean=0)
     assert s.run(FakeClient(s.truth), "--yes") == 0

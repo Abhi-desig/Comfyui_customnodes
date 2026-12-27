@@ -28,7 +28,15 @@ import yaml
 from PIL import Image
 
 from .adapters import prefilter
-from .adapters.claude_judge import TWO_TIER_RULE, ClaudeJudge, CostTracker, RubricConfig, build_client, rubric_hash
+from .adapters.claude_judge import (
+    SPOT_CHECK_PERCENT,
+    TWO_TIER_RULE,
+    ClaudeJudge,
+    CostTracker,
+    RubricConfig,
+    build_client,
+    rubric_hash,
+)
 from .config import ConfigError
 from .models import Asset
 from .ports import JudgeUnavailable
@@ -323,11 +331,13 @@ def run(args: argparse.Namespace, client: Any) -> int:
             missed = _cell(r["missed"], r["human_failures"])
             rejected = _cell(r["false_rejects"], r["human_passes"])
             print(f"  {check:24}{missed:24}{rejected:24}{problem_with(r['missed'], r['human_failures'], args.target) or 'OK'}")
-        # Every image it sends on is paid for twice, so a model that fails nearly everything saves nothing.
+        # Every image it sends on is paid for twice, and so is the spot check of the ones it passes,
+        # so a model that fails nearly everything saves nothing.
         saves = True
         if second_model:
             alone, first_cost = (n * sum(call_cost(rubric, m, i) for i in images) / len(images) for m in (second_model, model))
-            both = first_cost + (good_sent_on / good if good else 1) * alone
+            sent_on = good_sent_on / good if good else 1
+            both = first_cost + (sent_on + (1 - sent_on) * SPOT_CHECK_PERCENT / 100) * alone
             saves = both < alone
             print(f"  It sends {'at least ' if model in silent else ''}{good_sent_on} of {good} all-good images on to {second_model}: about ${both:.4f} per image,")
             print(f"  against ${alone:.4f} for {second_model} alone. {'OK' if saves else 'NOT WORTH IT'}")
