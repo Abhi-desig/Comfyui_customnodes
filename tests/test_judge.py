@@ -24,6 +24,7 @@ from PIL import Image, ImageDraw
 
 from comfy_controller.adapters.claude_judge import ClaudeJudge, CostTracker, RubricCheck, RubricConfig
 from comfy_controller.adapters.prefilter import PrefilterConfig
+from comfy_controller.config import ConfigError
 from comfy_controller.models import Asset, CheckResult, FixProposal, QCVerdict
 from comfy_controller.ports import JudgeUnavailable
 
@@ -372,6 +373,23 @@ def test_rubric_config_from_yaml_loads_the_real_project_file() -> None:
     assert config.required_check_names  # at least one required check
     assert "adjust_steps" in config.fix_bounds
     assert config.slot_allowlist
+
+
+def test_empty_check_list_never_passes() -> None:
+    assert QCVerdict(checks=[]).passed is False
+
+
+def test_rubric_without_a_required_check_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="required"):
+        RubricConfig.from_dict({"checks": [{"name": "a", "question": "?", "required": False}]}, base_dir=tmp_path)
+    with pytest.raises(ConfigError, match="required"):
+        RubricConfig.from_dict({"checks": None}, base_dir=tmp_path)
+
+
+async def test_optional_only_rubric_never_combines_to_a_verdict(asset: Asset, clean_image: Path) -> None:
+    judge, _ = make_judge([all_pass()], make_config(checks=CHECKS[2:]))
+    with pytest.raises(JudgeUnavailable, match="no required checks"):
+        await judge.judge(asset, [clean_image])
 
 
 def test_cost_tracker_accumulates_across_calls() -> None:

@@ -20,10 +20,9 @@ rationale, this is the short version):
      every trigger listed in `_call_once()`.
   8. Cost accounting via `CostTracker`.
 
-QCVerdict.passed (frozen, in models.py) is `all(c.passed for c in checks)` —
-an unconditional AND over every entry. Because that property can't be
-changed, only `required: true` rubric checks are allowed into
-`QCVerdict.checks`: an optional/nice-to-have check failing must never flip
+QCVerdict.passed (in models.py) is an unconditional AND over every entry, and
+False when there are none. So only `required: true` rubric checks are allowed
+into `QCVerdict.checks`: an optional/nice-to-have check failing must never flip
 `passed` to False. Optional checks are still asked (for grounding) and their
 results are folded into `critique` (display-only) instead.
 """
@@ -41,6 +40,7 @@ import anthropic
 import structlog
 import yaml
 
+from ..config import ConfigError
 from ..models import Asset, CheckResult, FixAction, FixProposal, QCVerdict
 from ..ports import JudgeUnavailable
 from . import prefilter
@@ -97,7 +97,10 @@ class RubricConfig:
     @classmethod
     def from_yaml(cls, path: str | Path) -> RubricConfig:
         path = Path(path)
-        raw = yaml.safe_load(path.read_text()) or {}
+        try:
+            raw = yaml.safe_load(path.read_text()) or {}
+        except OSError as exc:
+            raise ConfigError(f"could not read rubric file {path}: {exc}") from exc
         return cls.from_dict(raw, base_dir=path.parent)
 
     @classmethod
@@ -109,8 +112,10 @@ class RubricConfig:
                 required=bool(c.get("required", True)),
                 exemplar_images=tuple(base_dir / p for p in c.get("exemplar_images", ())),
             )
-            for c in raw.get("checks", ())
+            for c in raw.get("checks") or ()
         )
+        if not any(c.required for c in checks):
+            raise ConfigError("rubric has no `required: true` check, so nothing could ever fail an image")
 
         fix_raw = raw.get("fix", {})
         bounds = {
@@ -408,6 +413,8 @@ class ClaudeJudge:
 
     def _combine(self, samples: list[QCVerdict]) -> QCVerdict:
         required_names = [c.name for c in self._config.checks if c.required]
+        if not required_names:
+            raise JudgeUnavailable("rubric has no required checks, so there is nothing to pass")
         optional_names = [c.name for c in self._config.checks if not c.required]
 
         combined_checks: list[CheckResult] = []

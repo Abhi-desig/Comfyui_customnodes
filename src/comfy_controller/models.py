@@ -178,7 +178,7 @@ class QCVerdict(BaseModel):
 
     @property
     def passed(self) -> bool:
-        return all(c.passed for c in self.checks)
+        return bool(self.checks) and all(c.passed for c in self.checks)  # no checks is not a pass
 
     @property
     def failed_checks(self) -> list[str]:

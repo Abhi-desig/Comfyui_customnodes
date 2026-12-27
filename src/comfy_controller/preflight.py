@@ -306,6 +306,19 @@ async def check_slack(cfg: AppConfig, *, client: Any = None) -> PreflightResult:
     return PreflightResult("slack", Status.PASS, f"auth.test OK -- team={resp.get('team')!r} (no message posted)")
 
 
+def check_judge(cfg: AppConfig) -> tuple[PreflightResult, Any]:
+    """Builds the judge exactly as `run` does, so a missing or unusable rubric fails here, not at night."""
+    from .cli import _build_judge
+
+    try:
+        judge = _build_judge(cfg)
+    except Exception as exc:  # noqa: BLE001 - whatever stops the judge being built also stops the run
+        return PreflightResult(
+            "judge", Status.FAIL, f"{type(exc).__name__}: {exc}", f"fix rubric_path ({cfg.rubric_path!r}) or that file.",
+        ), None
+    return PreflightResult("judge", Status.PASS, f"judge_backend={cfg.judge_backend} is ready"), judge
+
+
 async def check_end_to_end(
     comfy: ComfyHTTP, judge: Any, workflow: tuple[str, dict[str, Any]] | None, output_dir: str | None, timeout: float
 ) -> PreflightResult:
@@ -383,16 +396,18 @@ async def run(
         results.append(await _safe("disk_space", check_disk_space, cfg.comfy_output_dir, min_free_gb))
         results.append(await _safe("heartbeat_dir", check_heartbeat_dir, cfg.heartbeat_file))
         results.append(await _safe("slack", check_slack, cfg))
+        judge_result, judge = check_judge(cfg)
+        results.append(judge_result)
         if quick:
             results.append(PreflightResult("end_to_end", Status.SKIP, "--quick"))
+        elif judge is None:
+            results.append(PreflightResult("end_to_end", Status.SKIP, "needs a working judge, see above"))
         else:
-            from .cli import _build_judge
-
             comfy = ComfyHTTP(cfg.comfy_base_url, session=session)
             try:
                 workflow = workflows[0] if workflows else None
                 results.append(await _safe(
-                    "end_to_end", check_end_to_end, comfy, _build_judge(cfg), workflow, cfg.comfy_output_dir, e2e_timeout_s
+                    "end_to_end", check_end_to_end, comfy, judge, workflow, cfg.comfy_output_dir, e2e_timeout_s
                 ))
             finally:
                 await comfy.close()

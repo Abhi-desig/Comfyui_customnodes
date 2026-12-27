@@ -484,6 +484,17 @@ async def test_run_reports_config_failure_and_stops(tmp_path):
     assert "config" in out.getvalue()
 
 
+async def test_run_fails_on_a_missing_rubric_even_with_quick(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    cfg_path = _write_yaml(tmp_path / "cfg.yaml", {
+        "comfy_base_url": "http://127.0.0.1:9", "rubric_path": str(tmp_path / "missing.yaml"),
+    })
+    out = io.StringIO()
+    assert await preflight.run(str(cfg_path), quick=True, out=out) == 1
+    assert "[FAIL]  judge" in out.getvalue()
+    assert "missing.yaml" in out.getvalue()
+
+
 async def test_run_quick_end_to_end_full_pipeline(tmp_path):
     """A close-to-real run() against FakeComfy + judge_backend=fake, with
     --quick equivalent semantics disabled so end_to_end actually runs, and a
