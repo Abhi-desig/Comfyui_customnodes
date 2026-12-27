@@ -48,9 +48,6 @@ class FakeJudge:
 
     # ------------------------------------------------------------------- scripting
 
-    def queue_verdict(self, verdict: QCVerdict) -> None:
-        self._queue.append(verdict)
-
     def queue_pass(self, *, name: str = "ok", evidence: str = "scripted pass", **verdict_kwargs) -> None:
         self._queue.append(
             QCVerdict(checks=[CheckResult(name=name, evidence=evidence, passed=True)], **verdict_kwargs)

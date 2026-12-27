@@ -14,7 +14,7 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Sequence
+from typing import Callable
 
 from ..models import AssetKind, AssetState, ErrorClass, ExecutionError
 
@@ -110,16 +110,12 @@ _DEFAULT_RULES: tuple[_Rule, ...] = (
 class ErrorClassifier:
     """Maps an `ExecutionError` to an `ErrorClass`.
 
-    Table-driven and easily extended: pass additional `_Rule`s (or just append
-    to a copy of `_DEFAULT_RULES`) rather than growing an if/elif chain.
+    Table-driven: add to `_DEFAULT_RULES` rather than growing an if/elif chain.
     Anything that matches no rule falls back to UNKNOWN — it never raises.
     """
 
-    def __init__(self, extra_rules: Sequence[_Rule] = ()) -> None:
-        self._rules: tuple[_Rule, ...] = (*_DEFAULT_RULES, *extra_rules)
-
     def classify(self, error: ExecutionError) -> ErrorClass:
-        for rule in self._rules:
+        for rule in _DEFAULT_RULES:
             if rule.matches(error.exception_type, error.exception_message):
                 return rule.error_class
         return ErrorClass.UNKNOWN

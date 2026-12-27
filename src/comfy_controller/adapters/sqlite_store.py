@@ -1,6 +1,6 @@
 """SQLite adapter for StorePort.
 
-The DB is the sole source of truth (req #8): every decision the caller makes —
+The DB is the sole source of truth: every decision the caller makes —
 what to claim next, what needs reconciliation, whether an asset has crashed
 too many times — is answered by reading this file, never by parsing logs.
 
@@ -85,7 +85,7 @@ _MIGRATIONS: list[tuple[int, str]] = [
             -- cleared by transition(). Lets transition() tell "this row is
             -- completing normally after claim->submit" apart from "this row
             -- is being finalized after a crash found it mid-flight" —
-            -- exactly the distinction req #5's crash_count needs, since both
+            -- exactly the distinction crash_count needs, since both
             -- cases otherwise look identical (a CLAIMED/SUBMITTED row being
             -- transitioned out).
             reconciling        INTEGER NOT NULL DEFAULT 0
@@ -154,8 +154,7 @@ class SQLiteStore:
     def _connect(self) -> sqlite3.Connection:
         # isolation_level=None -> autocommit; we drive BEGIN IMMEDIATE/COMMIT/
         # ROLLBACK explicitly so the conditional UPDATEs below are exactly the
-        # transactions req #2/#3 describe, not whatever implicit transaction
-        # sqlite3's default wrapping would pick.
+        # transactions we mean, not whatever sqlite3's default wrapping would pick.
         conn = sqlite3.connect(self._db_path, check_same_thread=False, isolation_level=None)
         conn.row_factory = sqlite3.Row
         # Pragmas are per-connection, not persisted in the DB file, so they
@@ -205,13 +204,12 @@ class SQLiteStore:
         prompt_id: str | None,
         error_type: str | None,
         verdict_summary: str | None,
-        duration: float | None,
     ) -> None:
         self._conn.execute(
             """INSERT INTO run_log
-                 (asset_id, attempt, ts, state, prompt_id, error_type, verdict_summary, duration)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (asset_id, attempt, time.time(), state.value, prompt_id, error_type, verdict_summary, duration),
+                 (asset_id, attempt, ts, state, prompt_id, error_type, verdict_summary)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (asset_id, attempt, time.time(), state.value, prompt_id, error_type, verdict_summary),
         )
 
     # --------------------------------------------------------------- StorePort
@@ -297,7 +295,7 @@ class SQLiteStore:
                     # Deterministic, content-derived key (Asset.job_key +
                     # this attempt number) so a re-run finds its own output
                     # on disk via filename_prefix even if comfy_prompt_id was
-                    # never durably recorded -- see req #1 in the task brief.
+                    # never durably recorded.
                     # The caller supplies this because the store alone has
                     # neither model_version nor graph_hash to build it.
                     asset = Asset.model_validate_json(row["asset_json"])
@@ -310,7 +308,7 @@ class SQLiteStore:
                     job_key = uuid.uuid4().hex
 
                 # The WHERE clause here -- not the BEGIN IMMEDIATE lock -- is
-                # what req #2 actually requires: even a second connection
+                # what stops a double claim: even a second connection
                 # racing us with the identical statement must affect 0 rows.
                 # 'pending' is always a fresh start (new, or approved for another
                 # go), so earlier failures don't count against it.
@@ -329,7 +327,7 @@ class SQLiteStore:
                 new_row = self._conn.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
                 self._log_run(
                     asset_id, new_row["attempt"], AssetState.CLAIMED,
-                    prompt_id=None, error_type=None, verdict_summary=None, duration=None,
+                    prompt_id=None, error_type=None, verdict_summary=None,
                 )
                 self._conn.execute("COMMIT")
                 return self._row_to_record(new_row)
@@ -402,7 +400,7 @@ class SQLiteStore:
                 ).fetchone()
                 self._log_run(
                     asset_id, row["attempt"], AssetState.SUBMITTED,
-                    prompt_id=prompt_id, error_type=None, verdict_summary=None, duration=None,
+                    prompt_id=prompt_id, error_type=None, verdict_summary=None,
                 )
                 self._conn.execute("COMMIT")
             except sqlite3.IntegrityError as exc:
@@ -470,7 +468,7 @@ class SQLiteStore:
 
                 prior_state = AssetState(row["state"])
                 crash_count = row["crash_count"]
-                # req #5: only count it as a crash when this row was actually
+                # Only count it as a crash when this row was actually
                 # flagged by needing_reconciliation() -- i.e. we are
                 # finalizing a claim/submission left over from a restart, not
                 # completing one that ran start-to-finish this session.
@@ -503,7 +501,6 @@ class SQLiteStore:
                     prompt_id=row["comfy_prompt_id"],
                     error_type=(error.exception_type if error is not None else None),
                     verdict_summary=verdict_summary,
-                    duration=None,
                 )
                 self._conn.execute("COMMIT")
             except BaseException:
@@ -512,7 +509,7 @@ class SQLiteStore:
 
     async def requeue_for_regeneration(self, asset_id: str) -> None:
         """`comfyctl regenerate`: reset a row that waits for a person to a fresh
-        PENDING one. Admin-only, so not part of the frozen `StorePort`.
+        PENDING one. Admin-only, so not part of `StorePort`.
 
         It gets the same full set of retries as any new asset (claiming a
         PENDING row zeroes `failure_count`). `attempt` keeps counting: a reused
@@ -575,7 +572,7 @@ class SQLiteStore:
                 self._log_run(
                     asset_id, row["attempt"], AssetState(row["state"]),
                     prompt_id=row["comfy_prompt_id"], error_type=None,
-                    verdict_summary=note, duration=None,
+                    verdict_summary=note,
                 )
                 self._conn.execute("COMMIT")
             except BaseException:
@@ -600,7 +597,7 @@ class SQLiteStore:
                 self._conn.execute("COMMIT")
                 # Never silently assume success or failure here -- just hand
                 # back exactly what's ambiguous and let the caller verify
-                # against ComfyUI (req #4).
+                # against ComfyUI.
                 return [self._row_to_record(r) for r in rows]
             except BaseException:
                 self._conn.execute("ROLLBACK")

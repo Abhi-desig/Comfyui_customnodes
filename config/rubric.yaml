@@ -47,27 +47,17 @@
 #      scroll?" is inherently a taste question -- that's why it's marked
 #      `required: false` below, not because it doesn't matter.
 #
-# When you add exemplar images (see the `exemplar_images` /
-# `exemplar_fail_images` slots on each check), pick ones where the pass/fail
-# line is exactly what the question is asking about, not a generically
-# "good" or "bad" image -- an exemplar with three unrelated problems teaches
-# the judge the wrong lesson.
+# When you add exemplar images (`exemplar_images` on each check), pick ones that
+# clearly pass exactly what the question asks, not just generally "good" images.
 #
 # -----------------------------------------------------------------------------
-# Design constraints this file exists to satisfy (see task brief for the
-# full rationale -- this is the short version, for whoever touches this
-# file's Python-facing structure):
+# Rules this file follows (for whoever touches its Python-facing structure):
 #   - binary yes/no checks only, no 1-10 scores
 #   - each check: name, question, required (bool), optional exemplar images
 #   - `required: false` checks are still asked (for context / grounding) but
 #     never gate `QCVerdict.passed` -- see claude_judge.py's `_combine()` for
-#     why (QCVerdict.passed ANDs every entry in `checks`, and that model is
-#     frozen, so only required checks are allowed into that list).
-#   - `exemplar_fail_images` is a slot for human authors to fill in; the
-#     current loader (`RubricConfig.from_dict`) only reads `exemplar_images`
-#     (kept as the pass-exemplar field name for backwards compatibility) --
-#     wiring fail-exemplars into the actual prompt is a follow-up for
-#     whoever owns claude_judge.py, tracked here so it isn't forgotten.
+#     why (QCVerdict.passed ANDs every entry in `checks`, so only required
+#     checks are allowed into that list).
 
 # `model` judges every image, until docs/calibration.md's command has proved a
 # cheaper model good enough and saved `judge_calibration.yaml` next to this
@@ -148,10 +138,6 @@ fix:
 #                          images pass.
 #   exemplar_images        optional list of image paths (relative to this
 #                          file) showing a clear PASS for this specific check
-#   exemplar_fail_images   optional list of image paths showing a clear FAIL
-#                          for this specific check (see the loader note above
-#                          -- authored here as a slot even though not yet
-#                          consumed by claude_judge.py)
 #
 # Keep this to 6-8 checks total. More than that and each one gets a smaller
 # share of the model's attention; fewer and you're probably merging two
@@ -164,7 +150,6 @@ checks:
       fully in frame, and not occluded or cropped off?
     required: true
     exemplar_images: []
-    exemplar_fail_images: []
 
   - name: no_artifacts
     question: >-
@@ -172,7 +157,6 @@ checks:
       objects, visible watermarks, or seams from inpainting/outpainting?
     required: true
     exemplar_images: []
-    exemplar_fail_images: []
 
   - name: anatomy_correct
     question: >-
@@ -180,7 +164,6 @@ checks:
       malformed faces or hands?
     required: true
     exemplar_images: []
-    exemplar_fail_images: []
 
   - name: matches_brief
     question: >-
@@ -188,7 +171,6 @@ checks:
       creative brief for this asset?
     required: true
     exemplar_images: []
-    exemplar_fail_images: []
 
   - name: brand_palette_match
     question: >-
@@ -196,7 +178,6 @@ checks:
       clashing neon casts) rather than a jarring off-palette wash?
     required: true
     exemplar_images: []
-    exemplar_fail_images: []
 
   - name: lighting_quality
     question: >-
@@ -204,7 +185,6 @@ checks:
       highlights or crushed, detail-less shadows?
     required: true
     exemplar_images: []
-    exemplar_fail_images: []
 
   - name: composition_polish
     question: >-
@@ -212,7 +192,6 @@ checks:
       than accidental-looking?
     required: false   # nice-to-have -- never blocks on its own
     exemplar_images: []
-    exemplar_fail_images: []
 
   - name: aesthetic_appeal
     question: >-
@@ -220,7 +199,6 @@ checks:
       scroll on paid social?
     required: false   # nice-to-have, and inherently a matter of taste
     exemplar_images: []
-    exemplar_fail_images: []
 
 # Shared few-shot images embedded once in the cached system prefix, in
 # addition to any per-check exemplars above. Paths are relative to this

@@ -6,10 +6,8 @@ from comfy_controller.core.policy import (
     BreakerState,
     CircuitBreaker,
     DEFAULT_CLASSIFIER,
-    ErrorClassifier,
     QC_MAX_RETRIES,
     RetryPolicy,
-    _Rule,
 )
 from comfy_controller.models import AssetKind, AssetState, ErrorClass, ExecutionError
 
@@ -72,15 +70,6 @@ def test_classifier_oom_is_temporary_and_never_a_restart_signal():
 def test_classifier_never_crashes_on_garbage_input():
     error = ExecutionError(prompt_id="p", exception_type="\x00weird", exception_message="")
     assert DEFAULT_CLASSIFIER.classify(error) is ErrorClass.UNKNOWN
-
-
-def test_classifier_is_easily_extended():
-    custom = ErrorClassifier(
-        extra_rules=[_Rule(ErrorClass.PERMANENT, message_substrings=("banana",))]
-    )
-    assert custom.classify(_err("RuntimeError", "banana peel on the GPU")) is ErrorClass.PERMANENT
-    # Extension doesn't remove the defaults.
-    assert custom.classify(_err("torch.cuda.OutOfMemoryError", "oom")) is ErrorClass.TEMPORARY
 
 
 # --------------------------------------------------------------------------- RetryPolicy
