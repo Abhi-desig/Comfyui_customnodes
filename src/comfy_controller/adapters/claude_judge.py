@@ -240,7 +240,8 @@ def _brief_block(asset: Asset) -> str:
     """The brief comes from the manifest, so it is untrusted text: no control or
     invisible characters, and no `<` that could close the tag early."""
     brief = str(asset.inputs.get("brief") or asset.inputs.get("prompt") or "")
-    brief = "".join(c if c.isprintable() else " " for c in brief).strip()
+    # The two joiners are invisible too, but Persian, Hindi and emoji need them.
+    brief = "".join(c if c.isprintable() or c in "\u200c\u200d" else " " for c in brief).strip()
     if not brief:
         log.warning("judge.no_brief", asset_id=asset.id)
         return (
@@ -327,8 +328,8 @@ class ClaudeJudge:
     def _user_content(self, asset: Asset, image_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         prompt = (
             f"{_brief_block(asset)}\n\n"
-            f"Evaluate the attached image(s) for asset `{asset.id}` (workflow: {asset.workflow}) "
-            "against every rubric check above. Respond with the structured schema only."
+            "Evaluate the attached image(s) against every rubric check above. "
+            "Respond with the structured schema only."
         )
         return [*image_blocks, {"type": "text", "text": prompt}]
 
