@@ -303,26 +303,30 @@ def run(args: argparse.Namespace, client: Any) -> int:
     for model in models:  # cheapest first
         # A cheaper model is measured together with the rubric's own, because that is how it will be used.
         second_model = rubric.model if rubric.votes_first(model) else None
-        answers, gaps, unanswered, silent = [], [], [], set()
+        answers, best_case, unanswered, silent = [], [], [], set()
         good = good_sent_on = 0
         for i in images:
             first = votes[i.key, model, version][:n]
             second = votes[i.key, second_model, version][:n] if second_model else None
             # The second model is only needed where the first one failed something.
             second_needed = second is not None and not all(all(v.values()) for v in first)
-            if len(first) == n and all(i.labels.values()):
+            if all(i.labels.values()):
                 good += 1
-                good_sent_on += second_needed
+                good_sent_on += second_needed and len(first) == n
+            # The best a missing answer can still do is agree with the person, but what every
+            # vote of the first model passed stays passed, whatever the second one says.
+            settled = {c: True for c in asked.required_check_names if len(first) == n and all(v[c] for v in first)}
+            passed = i.labels | settled | by_code[i.key]
             if len(first) < n:
                 unanswered.append(i.path.name)
                 silent.add(model)
             elif second_needed and len(second) < n:
                 unanswered.append(i.path.name)
                 silent.add(second_model)
-                gaps.append(i)
             else:
-                passed = {c: would_pass(c, first, second) for c in asked.required_check_names}
-                answers.append((i, passed | by_code[i.key]))
+                passed = {c: would_pass(c, first, second) for c in asked.required_check_names} | by_code[i.key]
+                answers.append((i, passed))
+            best_case.append((i, passed))
         rows = {check: measure(check, answers) for check in checks}
         print(f"\n{model}: {len(answers)} of {len(images)} images answered")
         if second_model:
@@ -338,12 +342,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
             alone, first_cost = (n * sum(call_cost(rubric, m, i) for i in images) / len(images) for m in (second_model, model))
             both = first_cost + (good_sent_on / good if good else 1) * alone
             saves = both < alone
-            print(f"  It sends {good_sent_on} of {good} all-good images on to {second_model}: about ${both:.4f} per image,")
+            print(f"  It sends {'at least ' if model in silent else ''}{good_sent_on} of {good} all-good images on to {second_model}: about ${both:.4f} per image,")
             print(f"  against ${alone:.4f} for {second_model} alone. {'OK' if saves else 'NOT WORTH IT'}")
-        # Too many misses even if the second model filled its gaps exactly like the person did.
-        best = [measure(check, answers + [(i, i.labels) for i in gaps]) for check in checks]
+        # Out for good if it falls short even in the best case: one refused image can't hide that.
+        best = [measure(check, best_case) for check in checks]
         accurate = not any(problem_with(r["missed"], r["human_failures"], args.target) for r in best)
-        if model not in silent and not (accurate and saves):
+        if not (accurate and saves):
             disproved.add(model)
         if chosen or blocked or model in disproved:
             continue

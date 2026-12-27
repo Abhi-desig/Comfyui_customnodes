@@ -136,10 +136,11 @@ no model is approved: the command names those images and exits with code 1.
 Run it again. If the same images keep failing
 (a model can refuse one), remove those rows from the CSV.
 
-If no model is approved, and an existing file approves a model that answered
-every image this time and still fell short (however the rubric's `model` would
-have filled any gaps of its own), the file is deleted: that approval
-no longer holds. This
+A missing answer can't protect a model that is already out: if it would fall
+short even with every missing answer right, it counts as not good enough.
+
+If no model is approved, and an existing file approves a model that fell short
+this time, the file is deleted: that approval no longer holds. This
 also happens when the new CSV simply has too few images, so don't use `--yes`
 with a small trial CSV. To get the file back, run again with the full CSV;
 its answers are saved, so that is free.

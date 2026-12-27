@@ -287,6 +287,46 @@ def test_a_gap_in_the_second_model_matters_only_where_it_is_needed(
     assert not s.out.exists()
 
 
+@pytest.mark.parametrize("dear_is_blind", [True, False])
+def test_a_refusal_cannot_save_a_disproved_approval(tmp_path: Path, dear_is_blind: bool) -> None:
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+    blind = (CHEAP, DEAR) if dear_is_blind else (CHEAP,)
+
+    s.run(FakeClient(s.truth, blind=blind, refuse_after={CHEAP: 55 * 3 - 1}), "--yes")
+
+    if dear_is_blind:
+        assert not s.out.exists()
+    else:  # CHEAP is out for good, so its gap doesn't hold up the next model either
+        assert yaml.safe_load(s.out.read_text())["model"] == DEAR
+
+
+def test_a_gap_in_the_second_model_does_not_undo_a_certain_miss(tmp_path: Path) -> None:
+    """CHEAP passes every bad subject but objects to the anatomy there, so DEAR is asked and
+    refuses. Whatever DEAR would say about the anatomy, the subject has passed."""
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+    client = FakeClient(s.truth, refuse_after={DEAR: 0})
+    client.sees = {CHEAP: {
+        k: {"subject_present": True, "anatomy_correct": labels["anatomy_correct"] and labels["subject_present"]}
+        for k, labels in s.truth.items()
+    }}
+
+    assert s.run(client, "--yes") == 1
+
+    assert not s.out.exists()
+
+
+def test_an_approval_survives_answers_that_could_still_support_it(tmp_path: Path) -> None:
+    """An outage: CHEAP is right as far as it got, but it didn't get far."""
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+
+    assert s.run(FakeClient(s.truth, refuse_after={CHEAP: 9, DEAR: 9}), "--yes") == 1
+
+    assert yaml.safe_load(s.out.read_text()) == {"model": CHEAP}
+
+
 def test_a_gap_in_the_second_model_cannot_save_a_disproved_approval(tmp_path: Path) -> None:
     s = Setup(tmp_path)
     s.out.write_text(yaml.safe_dump({"model": CHEAP}))
