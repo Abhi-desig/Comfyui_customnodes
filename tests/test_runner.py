@@ -729,9 +729,33 @@ async def test_a_fix_that_changes_nothing_reseeds_instead_of_remaking_the_image(
         await store.close()
 
 
+@pytest.mark.parametrize(
+    ("deltas", "fails"),
+    [
+        ([("adjust_steps", 5), ("adjust_steps", 5)], "p3"),  # the reseeded job then fails to execute
+        ([("adjust_steps", 5), ("adjust_strength", -0.2), ("adjust_steps", 5)], None),  # round 3 == round 1
+    ],
+)
+async def test_no_graph_is_ever_sent_twice_after_a_rejection(tmp_path, deltas, fails):
+    judge = FakeJudge()
+    for n, (action, delta) in enumerate(deltas):
+        judge.queue_fail(name=f"check{n}", fix=FixProposal(action=action, delta=delta))
+    comfy = _ScriptedComfy(lambda pid, g: _oom(pid) if pid == fails else _saves_all(pid, g))
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    runner.retry_policy.next_action = lambda *_a, **_k: RetryDecision(True, 0.0)  # skip the 10 s backoff
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path), seed=7)]), timeout=10.0)
+        assert read_all_records(store)[0].state is AssetState.SAVED
+        sent = [tuple(sorted(_sampler(g).items())) for g in comfy.graphs]
+        assert len(sent) == len(set(sent)) == 4
+        assert _sampler(comfy.graphs[-1])["steps"] == 25  # the last fix still applies
+    finally:
+        await store.close()
+
+
 async def test_requeued_asset_carries_on_from_its_last_fix(tmp_path):
-    """H12, single images: an execution failure or a stop during a repair
-    forgot the fix, so the next claim remade the image already rejected."""
+    """H12, single images: a stop during a repair forgot the fix, so the next
+    claim remade the image already rejected."""
     class _StopsOnRepair(_ScriptedComfy):
         async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
             if prompt_id == "p2":

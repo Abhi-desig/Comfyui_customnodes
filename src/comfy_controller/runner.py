@@ -639,7 +639,7 @@ class BatchRunner:
             return
 
         seed = _first_seed(record)
-        patched = _apply_qc_fix(graph, FixProposal(), asset=asset, seed=seed)
+        tried: list[dict[str, Any]] = []  # this claim's graphs, none of which may be sent twice
         qc_round = 0
 
         while True:
@@ -655,14 +655,16 @@ class BatchRunner:
             job_key = record.job_key if qc_round == 0 else f"{record.job_key}_qc{qc_round}"
             # `last_verdict` rejected the image this one replaces: last round's,
             # or the one a requeued asset's earlier claim ended on.
-            if record.last_verdict is not None:
-                fix, rejected = record.last_verdict.fix, patched
+            rejected = record.last_verdict
+            fix = rejected.fix if rejected is not None else FixProposal()
+            patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
+            # The same fix again, or one that changes nothing, would remake a
+            # rejected image, so reseed. An earlier claim's graphs are not
+            # known here, so a first round that follows a rejection always does.
+            if rejected is not None and (fix.action == "reseed" or qc_round == 0 or patched in tried):
+                seed = self._rng.getrandbits(32)
                 patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
-                if fix.action == "reseed" or patched == rejected:
-                    # A fix that changes nothing (the same one twice, an unmapped
-                    # slot) would remake the rejected image, so reseed instead.
-                    seed = self._rng.getrandbits(32)
-                    patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
+            tried.append(patched)
 
             try:
                 prompt_id = await self.comfy.submit(patched, job_key)
