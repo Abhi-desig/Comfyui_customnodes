@@ -201,16 +201,17 @@ def test_failure_rate_row_handles_zero_attempts():
     assert rows == []
 
 
-def test_flagged_frame_paths_covers_all_three_flagged_buckets_but_not_completed():
+def test_flagged_frame_paths_covers_every_flagged_bucket_but_not_completed():
     records = [
         make_record("ok-1", state=AssetState.SAVED, output_paths=["/out/ok.png"]),
+        make_record("park-1", state=AssetState.PARKED_APPROVAL, output_paths=["/out/park.png"], last_verdict=make_verdict()),
         make_record("skip-1", state=AssetState.SKIPPED_REVIEW, output_paths=["/out/skip.png"], last_verdict=make_verdict()),
         make_record("judge-1", state=AssetState.JUDGE_UNAVAILABLE, output_paths=["/out/judge.png"], last_error=make_error()),
         make_record("err-1", state=AssetState.PERMANENT_ERROR, output_paths=[], last_error=make_error()),
     ]
     report = build_morning_report(None, records)
-    paths = {str(p) for p in flagged_frame_paths(report)}
-    assert paths == {"/out/skip.png", "/out/judge.png"}
+    # The images waiting for a decision come first.
+    assert [str(p) for p in flagged_frame_paths(report)] == ["/out/park.png", "/out/skip.png", "/out/judge.png"]
 
 
 # -------------------------------------------------------------- AlertCoalescer

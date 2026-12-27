@@ -184,7 +184,7 @@ def flagged_frame_paths(report: MorningReport) -> list[Path]:
     clean success. JUDGE_UNAVAILABLE assets are included too -- the frame
     itself might be fine, it's the judge that broke, but a reviewer still wants
     to glance at it."""
-    flagged = report.skipped_for_review + report.judge_unavailable + report.permanent_errors
+    flagged = report.awaiting_approval + report.skipped_for_review + report.judge_unavailable + report.permanent_errors
     return [Path(r.output_paths[0]) for r in flagged if r.output_paths]
 
 
