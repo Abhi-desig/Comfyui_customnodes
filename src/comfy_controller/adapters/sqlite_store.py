@@ -337,6 +337,19 @@ class SQLiteStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    async def begin_retry_round(self, asset_id: str, job_key: str, rejection: QCVerdict) -> None:
+        """Before a claim's next image is submitted: a crash from here on must
+        look for that one, not find and judge the rejected one again."""
+        await asyncio.to_thread(self._begin_retry_round_sync, asset_id, job_key, rejection)
+
+    def _begin_retry_round_sync(self, asset_id: str, job_key: str, rejection: QCVerdict) -> None:
+        with self._lock:
+            self._conn.execute(
+                """UPDATE assets SET state='claimed', job_key=?, comfy_prompt_id=NULL, last_verdict_json=?
+                   WHERE id=? AND state IN ('claimed', 'submitted')""",
+                (job_key, rejection.model_dump_json(), asset_id),
+            )
+
     async def record_submission(self, asset_id: str, prompt_id: str) -> None:
         await asyncio.to_thread(self._record_submission_sync, asset_id, prompt_id)
 

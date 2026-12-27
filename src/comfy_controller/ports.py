@@ -88,6 +88,10 @@ class StorePort(Protocol):
         `WHERE id=? AND state IN ('pending','retry_wait')`."""
         ...
 
+    async def begin_retry_round(self, asset_id: str, job_key: str, rejection: QCVerdict) -> None:
+        """Point the claimed row at its next image before submitting it."""
+        ...
+
     async def record_submission(self, asset_id: str, prompt_id: str) -> None: ...
 
     async def record_gpu_seconds(self, asset_id: str, prompt_id: str, seconds: float) -> None:

@@ -670,6 +670,8 @@ class BatchRunner:
                 seed = self._rng.getrandbits(32)
                 patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
             tried.append(patched)
+            if qc_round and rejected is not None:
+                await self.store.begin_retry_round(asset.id, job_key, rejected)
 
             try:
                 prompt_id = await self.comfy.submit(patched, job_key)

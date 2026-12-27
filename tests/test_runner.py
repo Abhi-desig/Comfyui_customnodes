@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
+from PIL import Image
 
 from comfy_controller import runner as runner_module
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
@@ -984,6 +985,51 @@ async def test_a_crash_keeps_the_fix_the_asset_was_waiting_with(tmp_path, found)
         await runner._reconcile_startup()
         rec = read_all_records(store)[0]
         assert (rec.state, rec.last_verdict) == (AssetState.RETRY_WAIT, verdict)
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("killed_in", ["submit", "generation", "download"])
+async def test_a_crash_during_a_repair_never_judges_the_rejected_image_again(tmp_path, killed_in):
+    """The row still pointed at round 0, whose image is on disk: recovery
+    judged it again and could save it."""
+    class Killed(BaseException):  # nothing in the runner may catch it
+        pass
+
+    class _KilledInRound1(_ScriptedComfy):
+        async def submit(self, graph: dict[str, Any], job_key: str, front: bool = False) -> str:
+            if self._n and killed_in == "submit":
+                raise Killed
+            prompt_id = await super().submit(graph, job_key)
+            if not (prompt_id == "p2" and killed_in == "generation"):
+                Image.new("RGB", (8, 8)).save(tmp_path / f"{job_key}_00001_.png")
+            return prompt_id
+
+        async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+            if prompt_id == "p2":
+                raise Killed
+            return await super().await_outcome(prompt_id, timeout)
+
+    judge = FakeJudge()  # rejects the first image, and would pass it if asked again
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    runner, store = _make_runner(_KilledInRound1(_saves_all), judge, tmp_path / "s.db", concurrency=1)
+    await store.load_batch([Asset(id="a0", workflow=_workflow_json(tmp_path), seed=7)])
+    claim = await store.claim_next(job_key_fn=runner._job_key_fn)
+    with pytest.raises(Killed):
+        await runner._process_single(claim)
+    await store.close()
+
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db", concurrency=1)
+    runner.config.comfy_output_dir = tmp_path
+    try:
+        await runner._reconcile_startup()
+        rec = read_all_records(store)[0]
+        if killed_in == "download":  # round 1's image is there, so nothing is generated again
+            assert rec.state is AssetState.SAVED
+            assert [Path(p).name for p in rec.output_paths] == [f"{claim.job_key}_qc1_00001_.png"]
+        else:
+            assert rec.state is AssetState.RETRY_WAIT
+            assert rec.last_verdict.failed_checks == ["anatomy_correct"]
     finally:
         await store.close()
 
