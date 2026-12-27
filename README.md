@@ -259,6 +259,12 @@ The rubric the judge checks against lives in `config/rubric.yaml`, not in
 this doc — it's the single source of truth for what "quality failure" means
 for this batch.
 
+**A cheaper judge** is built in but off: a cheaper Claude model looks at every image
+first, and the model named in the rubric only settles its doubts and spot-checks 5%
+of what it passes. It switches on once `config/judge_calibration.yaml` exists, which
+you make from about 200 images you have labelled:
+[docs/calibration.md](docs/calibration.md).
+
 ## What has never been run for real
 
 Everything here has been tested only on developer machines and in CI, against a
