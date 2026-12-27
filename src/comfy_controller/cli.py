@@ -232,6 +232,7 @@ EXIT_FINISHED, EXIT_HALTED, EXIT_SIGTERM = 0, 3, 143
 
 async def _run_batch(config_path: str, manifest_path: str | None) -> int:
     cfg = AppConfig.load(config_path)
+    cfg.require_secrets()
     runner, store, comfy = build_runner(cfg)
     assets = (
         load_manifest(manifest_path, workflow_dir=cfg.workflow_dir, max_frame_count=cfg.max_frame_count)

@@ -144,14 +144,17 @@ class AppConfig(BaseModel):
         cfg.slack_bot_token = os.environ.get("SLACK_BOT_TOKEN")
         cfg.slack_webhook_url = os.environ.get("SLACK_WEBHOOK_URL")
 
-        if cfg.judge_backend == "claude" and not cfg.anthropic_api_key:
+        return cfg
+
+    def require_secrets(self) -> None:
+        """Only run, resume and preflight call this: the other commands never
+        reach the judge or Slack, so they must work without the keys."""
+        if self.judge_backend == "claude" and not self.anthropic_api_key:
             raise ConfigError("judge_backend=claude requires ANTHROPIC_API_KEY to be set in the environment")
-        if cfg.notifier == "slack" and not (cfg.slack_bot_token or cfg.slack_webhook_url):
+        if self.notifier == "slack" and not (self.slack_bot_token or self.slack_webhook_url):
             raise ConfigError(
                 "notifier=slack requires SLACK_BOT_TOKEN or SLACK_WEBHOOK_URL to be set in the environment"
             )
-
-        return cfg
 
 
 def _all_keys(node: Any, acc: set[str] | None = None) -> set[str]:

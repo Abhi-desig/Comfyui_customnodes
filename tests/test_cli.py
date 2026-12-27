@@ -59,7 +59,7 @@ def test_config_requires_anthropic_key_env_for_claude_backend(tmp_path, monkeypa
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     cfg_path = _write_yaml(tmp_path / "cfg.yaml", {"judge_backend": "claude"})
     with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
-        AppConfig.load(cfg_path)
+        AppConfig.load(cfg_path).require_secrets()
 
 
 def test_config_picks_up_secret_from_env_only(tmp_path, monkeypatch):
@@ -109,7 +109,7 @@ def test_config_slack_notifier_requires_token(tmp_path, monkeypatch):
     monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
     cfg_path = _write_yaml(tmp_path / "cfg.yaml", {"judge_backend": "fake", "notifier": "slack"})
     with pytest.raises(ConfigError, match="SLACK"):
-        AppConfig.load(cfg_path)
+        AppConfig.load(cfg_path).require_secrets()
 
 
 def test_config_rejects_unknown_top_level_field(tmp_path):
@@ -252,6 +252,29 @@ def test_cli_status_reports_counts(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "parked_approval" in out
     assert "TOTAL" in out
+
+
+def test_cli_only_run_and_resume_need_the_secrets(tmp_path, capsys, monkeypatch):
+    """M14: the commands that never reach the judge or Slack work without their keys."""
+    for name in ("ANTHROPIC_API_KEY", "SLACK_BOT_TOKEN", "SLACK_WEBHOOK_URL"):
+        monkeypatch.delenv(name, raising=False)
+    db_path = tmp_path / "s.db"
+    _seeded_store(db_path)
+    cfg_path = str(_write_yaml(
+        tmp_path / "cfg.yaml", {"judge_backend": "claude", "notifier": "slack", "db_path": str(db_path)}
+    ))
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(_workflow(tmp_path))}]))
+
+    assert main(["status", "--config", cfg_path]) == 0
+    assert main(["report", "--config", cfg_path]) == 0
+    assert main(["plan", "--config", cfg_path, str(manifest), "--assume-seconds", "5"]) == 0
+    assert main(["approve", "--config", cfg_path, "a0"]) == 0
+
+    capsys.readouterr()
+    for argv in (["run", "--config", cfg_path, str(manifest)], ["resume", "--config", cfg_path]):
+        assert main(argv) == 1
+        assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
 
 
 def test_cli_approve_requeues_for_regeneration_not_saved(tmp_path, capsys):

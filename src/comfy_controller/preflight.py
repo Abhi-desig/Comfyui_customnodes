@@ -98,9 +98,9 @@ async def _get_json(session: aiohttp.ClientSession, base_url: str, path: str) ->
 
 
 def check_config(config_path: str | Path) -> tuple[PreflightResult, AppConfig | None]:
-    # AppConfig.load already refuses judge_backend=claude without ANTHROPIC_API_KEY.
     try:
         cfg = AppConfig.load(config_path)
+        cfg.require_secrets()
     except ConfigError as exc:
         return PreflightResult("config", Status.FAIL, str(exc), "fix the config file/environment and re-run."), None
     # Which secrets are present, never their values.
