@@ -45,6 +45,8 @@ from comfy_controller.adapters.claude_judge import (
     CostTracker,
     RubricCheck,
     RubricConfig,
+    _SEND_AS,
+    _encode_image_block,
     _is_spot_checked,
     build_client,
 )
@@ -614,6 +616,26 @@ async def test_an_image_within_the_limit_is_sent_unchanged(asset: Asset, clean_i
     judge, client = make_judge([all_pass()], make_config(max_image_edge_px=256))  # exactly its size
     await judge.judge(asset, [clean_image])
     assert _sent_image(client) == ("image/png", clean_image.read_bytes())
+
+
+@pytest.mark.parametrize("limit", [100, 1000])  # shrunk, and sent as it is
+@pytest.mark.parametrize(
+    ("name", "saved_as", "sent_as"),
+    [("phone.jpg", "MPO", "JPEG"), ("wrong_name.jpg", "PNG", "PNG"), ("scan.png", "BMP", "PNG"), ("scan.tiff", "TIFF", "PNG")],
+)
+def test_the_media_type_matches_what_is_sent(tmp_path: Path, limit: int, name: str, saved_as: str, sent_as: str) -> None:
+    path = tmp_path / name
+    picture = Image.effect_noise((200, 100), 50).convert("RGB")
+    picture.save(path, format=saved_as, **({"save_all": True, "append_images": [picture]} if saved_as == "MPO" else {}))
+    with Image.open(path) as img:
+        assert img.format == saved_as
+
+    source = _encode_image_block(path, limit)["source"]
+
+    with Image.open(io.BytesIO(base64.b64decode(source["data"]))) as img:
+        assert source["media_type"] == Image.MIME[sent_as]
+        assert _SEND_AS[img.format] == sent_as  # an unshrunk MPO opens as MPO, but its bytes are a JPEG
+        assert img.width == min(200, limit)
 
 
 def test_a_nonsense_image_limit_is_refused(tmp_path: Path) -> None:

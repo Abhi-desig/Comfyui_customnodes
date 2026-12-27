@@ -58,7 +58,9 @@ from .prefilter import PrefilterConfig
 
 log = structlog.get_logger(__name__)
 
-_MEDIA_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+# Image format -> what to send it as; anything else becomes a PNG. MPO is what many phones
+# save as .jpg: a JPEG with extra pictures behind it.
+_SEND_AS = {"PNG": "PNG", "JPEG": "JPEG", "MPO": "JPEG", "WEBP": "WEBP"}
 
 # Evidence this short or this generic reads as templated, not observed — the
 # whole point of "evidence before verdict" is defeated if the model can just
@@ -321,17 +323,16 @@ class CostTracker:
 
 
 def _encode_image_block(path: Path, max_edge_px: int) -> dict[str, Any]:
-    media_type = _MEDIA_TYPES.get(path.suffix.lower(), "image/png")
     content = path.read_bytes()
     with Image.open(io.BytesIO(content)) as img:
-        if max(img.size) > max_edge_px:
-            kind = img.format or "PNG"
+        kind = _SEND_AS.get(img.format or "", "PNG")
+        if max(img.size) > max_edge_px or img.format not in _SEND_AS:
             img.thumbnail((max_edge_px, max_edge_px), Image.Resampling.LANCZOS)
             shrunk = io.BytesIO()
             img.save(shrunk, format=kind, quality=95)  # PNG has no quality setting and ignores it
-            media_type, content = Image.MIME[kind], shrunk.getvalue()
+            content = shrunk.getvalue()
     data = base64.standard_b64encode(content).decode("ascii")
-    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
+    return {"type": "image", "source": {"type": "base64", "media_type": Image.MIME[kind], "data": data}}
 
 
 def _brief_block(asset: Asset) -> str:
