@@ -32,7 +32,7 @@ from comfy_controller.models import (
     HealthVerdict,
     JobOutcome,
 )
-from comfy_controller.runner import BatchRunner, BudgetLimits, RunnerConfig, read_all_records
+from comfy_controller.runner import BatchRunner, BudgetLimits, RunnerConfig, _apply_qc_fix, read_all_records
 from comfy_controller.supervisor import HealthSupervisor
 from comfy_controller.testing.fake_comfy import Fault, FakeComfy, FakeComfyState
 from comfy_controller.testing.fake_judge import FakeJudge
@@ -666,6 +666,39 @@ async def test_stop_during_a_breaker_wait_hands_the_claim_back_and_still_reports
         assert reports == [{AssetState.RETRY_WAIT: 1}]
     finally:
         await store.close()
+
+
+# ------------------------------------------------------- which prompt is patched
+
+
+def _clip(text: str) -> dict[str, Any]:
+    return {"class_type": "CLIPTextEncode", "inputs": {"text": text, "clip": ["1", 1]}}
+
+
+@pytest.mark.parametrize(
+    ("positive", "between", "patched_node"),
+    [
+        (["6", 0], {}, "6"),
+        # ControlNet carries both sides, FluxGuidance only one.
+        (["7", 0], {"7": {"class_type": "ControlNetApplyAdvanced", "inputs": {"negative": ["4", 0], "positive": ["6", 0]}}}, "6"),
+        (["7", 0], {"7": {"class_type": "FluxGuidance", "inputs": {"guidance": 3.5, "conditioning": ["6", 0]}}}, "6"),
+        # Nothing to find: a loop, a missing node, a custom text encoder.
+        (["7", 0], {"7": {"class_type": "Reroute", "inputs": {"": ["7", 0]}}}, None),
+        (["99", 0], {}, None),
+        (["7", 0], {"7": {"class_type": "CLIPTextEncodeSDXL", "inputs": {"text_g": "a", "clip": ["1", 1]}}}, None),
+        # No `positive` input at all: the first text node, as before.
+        (None, {}, "4"),
+    ],
+)
+def test_prompt_lands_in_the_samplers_positive_node(positive, between, patched_node):
+    """L-i: the prompt went to the first CLIPTextEncode in key order, here the
+    negative prompt."""
+    inputs = {"seed": 0, "negative": ["4", 0], **({"positive": positive} if positive else {})}
+    graph = {"1": {"class_type": "CheckpointLoaderSimple", "inputs": {}}, "3": {"class_type": "KSampler", "inputs": inputs},
+             "4": _clip("blurry"), "6": _clip("a chair"), **between}
+    patched = _apply_qc_fix(graph, FixProposal(), asset=Asset(id="a", workflow="w", inputs={"prompt": "NEW"}), seed=5)
+    assert [i for i, n in patched.items() if n["inputs"].get("text") == "NEW"] == ([patched_node] if patched_node else [])
+    assert patched["3"]["inputs"]["seed"] == 5
 
 
 # ------------------------------------------------------------- job_key_fn fix
