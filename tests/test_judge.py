@@ -823,7 +823,7 @@ async def test_both_tiers_share_one_time_limit(asset: Asset, clean_image: Path, 
     answer = messages.create
 
     async def slow(**kwargs: Any) -> _FakeResponse:
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.2 if kwargs["model"] == CHEAP else 0.4)
         return await answer(**kwargs)
 
     messages.create = slow
@@ -872,6 +872,21 @@ async def test_a_spot_check_that_disagrees_goes_to_a_person(
     assert verdict.failed_checks == ["anatomy_correct", "_low_confidence"]  # the runner parks this one
     assert "spot check" in verdict.checks[-1].evidence
     assert [log["log_level"] for log in logs if log["event"] == "judge.spot_check_disagreed"] == ["warning"]
+
+
+async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
+    asset: Asset, clean_image: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("comfy_controller.adapters.claude_judge._MAX_CALL_S", 0.4)
+    judge, messages = _two_tier_judge(_rubric_file(tmp_path), [], [all_pass()] * 3)
+    answer = messages.create
+
+    async def hang(**kwargs: Any) -> _FakeResponse:
+        await asyncio.sleep(3600 if kwargs["model"] == CHEAP else 0)
+        return await answer(**kwargs)
+
+    messages.create = hang
+    assert (await judge.judge(asset, [clean_image])).passed
 
 
 @pytest.mark.parametrize(

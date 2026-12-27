@@ -74,6 +74,7 @@ _NO_BRIEF = (
 
 # One image, both tiers and retries included. The SDK obeys any `retry-after`, however long,
 # and a worker waiting past the dead-man's heartbeat limit (20 min) gets the box torn down.
+# The cheaper model gets half of it, so if that one hangs the top model still has time to answer.
 _MAX_CALL_S = 600.0
 
 SPOT_CHECK_PERCENT = 5
@@ -464,12 +465,13 @@ class ClaudeJudge:
             if c.decided_by == "code"
         ]
         images = [_encode_image_block(p, self._config.max_image_edge_px) for p in image_paths]
-        deadline = asyncio.get_running_loop().time() + _MAX_CALL_S
+        now = asyncio.get_running_loop().time()
+        deadline = now + _MAX_CALL_S
         first_tier, top = self._config.first_tier_model, self._config.model
 
         if first_tier:
             try:
-                samples = await self._votes(asset, images, first_tier, measured, deadline)
+                samples = await self._votes(asset, images, first_tier, measured, now + _MAX_CALL_S / 2)
             except JudgeUnavailable as exc:
                 log.warning("judge.first_tier_unavailable", asset_id=asset.id, model=first_tier, error=str(exc))
             else:
