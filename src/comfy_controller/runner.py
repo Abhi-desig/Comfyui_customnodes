@@ -1271,7 +1271,7 @@ class BatchRunner:
                 log.exception("reconciliation.failed", asset_id=rec.asset.id, error=str(exc))
                 with contextlib.suppress(Exception):
                     await self.store.transition(
-                        rec.asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0,
+                        rec.asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=rec.last_verdict,
                         error=ExecutionError(
                             prompt_id=rec.comfy_prompt_id or "",
                             exception_type=type(exc).__name__,
@@ -1338,7 +1338,9 @@ class BatchRunner:
 
         if found is None:
             # Genuinely ambiguous -- never guess. Requeue for a fresh attempt.
-            await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0)
+            await self.store.transition(
+                asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=rec.last_verdict
+            )
             return
 
         if found.succeeded:
@@ -1360,7 +1362,8 @@ class BatchRunner:
             decision = self.retry_policy.next_action(cls, attempt=rec.failure_count, kind=asset.kind)
             if decision.should_retry:
                 await self.store.transition(
-                    asset.id, AssetState.RETRY_WAIT, error=error, retry_after_s=decision.delay_s, count_failure=True
+                    asset.id, AssetState.RETRY_WAIT, error=error, retry_after_s=decision.delay_s, count_failure=True,
+                    verdict=rec.last_verdict,
                 )
             else:
                 assert decision.terminal_state is not None

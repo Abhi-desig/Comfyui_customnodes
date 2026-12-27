@@ -27,11 +27,13 @@ from comfy_controller.models import (
     Asset,
     AssetKind,
     AssetState,
+    CheckResult,
     ErrorClass,
     ExecutionError,
     FixProposal,
     HealthVerdict,
     JobOutcome,
+    QCVerdict,
 )
 from comfy_controller.runner import BatchRunner, BudgetLimits, RunnerConfig, _apply_qc_fix, read_all_records
 from comfy_controller.supervisor import HealthSupervisor
@@ -773,6 +775,33 @@ async def test_requeued_asset_carries_on_from_its_last_fix(tmp_path):
         assert await asyncio.wait_for(runner.run(), timeout=10.0) is True
         assert [_sampler(g)["steps"] for g in comfy.graphs] == [20, 25, 25]
         assert read_all_records(store)[0].state is AssetState.SAVED
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("found", ["nothing", "a failed job", "a store error"])
+async def test_a_crash_keeps_the_fix_the_asset_was_waiting_with(tmp_path, found):
+    class _Remembers(_ScriptedComfy):
+        async def history(self, prompt_id: str):
+            return {"status": {"status_str": "error"}, "outputs": {}} if found == "a failed job" else None
+
+    runner, store = _make_runner(_Remembers(_saves_all), FakeJudge(), tmp_path / "s.db")
+    verdict = QCVerdict(checks=[CheckResult(name="anatomy_correct", evidence="six fingers", passed=False)],
+                        fix=FixProposal(action="adjust_steps", delta=5))
+    try:
+        await store.load_batch([Asset(id="a0", workflow=_workflow_json(tmp_path))])
+        await store.claim_next(job_key_fn=runner._job_key_fn)
+        await store.transition("a0", AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=verdict)
+        await store.claim_next(job_key_fn=runner._job_key_fn)
+        await store.record_submission("a0", "killed-here")
+        if found == "a store error":
+            async def broken(_rec) -> None:
+                raise RuntimeError("boom")
+
+            runner._reconcile_one = broken
+        await runner._reconcile_startup()
+        rec = read_all_records(store)[0]
+        assert (rec.state, rec.last_verdict) == (AssetState.RETRY_WAIT, verdict)
     finally:
         await store.close()
 
