@@ -37,6 +37,7 @@ from .adapters.comfy_http import (
     ComfyValidationError, graph_hash, outcome_from_history, patch_graph, positive_text_nodes, seed_inputs, used_nodes,
 )
 from .adapters.frame_consistency import FrameConsistencyChecker
+from .config import BudgetLimits
 from .core.policy import CircuitBreaker, ErrorClassifier, RetryPolicy, DEFAULT_CLASSIFIER
 from .core.sequence import QCCompare, RegenerateFrame, SequenceRepairPlanner
 from .models import (
@@ -165,17 +166,6 @@ def compose_slot_text(original: str, addition: str) -> str:
 
 
 # --------------------------------------------------------------------- config
-
-
-@dataclass(frozen=True)
-class BudgetLimits:
-    """Hard caps enforced by the runner itself. Defence in depth -- the real
-    dead-man's switch lives outside this process (ops/deploy, another agent's
-    concern); this is what stops a runaway batch *before* that switch fires."""
-
-    max_wall_clock_s: float | None = None
-    max_gpu_seconds: float | None = None
-    max_judge_usd: float | None = None
 
 
 @dataclass

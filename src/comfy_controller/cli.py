@@ -36,7 +36,7 @@ from .manifest import ManifestError, load_manifest
 from .models import AssetState
 from .planner import PlanError
 from .ports import NotifierPort
-from .runner import BatchRunner, BudgetLimits, RunnerConfig, read_all_records
+from .runner import BatchRunner, RunnerConfig, read_all_records
 from .supervisor import HealthSupervisor
 from .testing.fake_judge import FakeJudge
 
@@ -132,18 +132,7 @@ def build_runner(cfg: AppConfig) -> tuple[BatchRunner, SQLiteStore, ComfyHTTP]:
     comfy = ComfyHTTP(cfg.comfy_base_url)
     judge = _build_judge(cfg)
     notifier = _build_notifier(cfg)
-    supervisor = HealthSupervisor(
-        comfy,
-        stall_timeout=cfg.supervisor.stall_timeout,
-        canary_timeout=cfg.supervisor.canary_timeout,
-        hard_ceiling=cfg.supervisor.hard_ceiling,
-        hysteresis_n=cfg.supervisor.hysteresis_n,
-        backoff_base=cfg.supervisor.backoff_base,
-        backoff_cap=cfg.supervisor.backoff_cap,
-        intensity_max_restarts=cfg.supervisor.intensity_max_restarts,
-        intensity_window=cfg.supervisor.intensity_window,
-        launch_argv=cfg.supervisor.launch_argv,
-    )
+    supervisor = HealthSupervisor(comfy, **cfg.supervisor.model_dump())
     runner_config = RunnerConfig(
         model_version=cfg.model_version,
         await_outcome_timeout_s=cfg.await_outcome_timeout_s,
@@ -154,15 +143,9 @@ def build_runner(cfg: AppConfig) -> tuple[BatchRunner, SQLiteStore, ComfyHTTP]:
         comfy_output_dir=Path(cfg.comfy_output_dir) if cfg.comfy_output_dir else None,
         heartbeat_file=Path(cfg.heartbeat_file) if cfg.heartbeat_file else None,
         heartbeat_interval_s=cfg.heartbeat_interval_s,
-        budget=BudgetLimits(
-            max_wall_clock_s=cfg.budget.max_wall_clock_s,
-            max_gpu_seconds=cfg.budget.max_gpu_seconds,
-            max_judge_usd=cfg.budget.max_judge_usd,
-        ),
+        budget=cfg.budget,
     )
-    breaker = CircuitBreaker(
-        now=time.monotonic, failure_threshold=cfg.breaker.failure_threshold, cooldown_s=cfg.breaker.cooldown_s
-    )
+    breaker = CircuitBreaker(now=time.monotonic, **cfg.breaker.model_dump())
     def _judge_cost_usd() -> float:
         # ClaudeJudge exposes a `.cost` CostTracker; FakeJudge doesn't track
         # spend at all, so default to 0.0 (no judge-cost budget to enforce).

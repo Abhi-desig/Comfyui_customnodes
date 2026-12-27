@@ -42,7 +42,11 @@ class ConfigError(RuntimeError):
     never be (the YAML file)."""
 
 
-class BudgetConfig(BaseModel):
+class BudgetLimits(BaseModel):
+    """Hard caps enforced by the runner itself. Defence in depth: the real
+    dead-man's switch lives outside this process (ops/deadman.sh); this is what
+    stops a runaway batch *before* that switch fires."""
+
     model_config = ConfigDict(extra="forbid")
 
     max_wall_clock_s: float | None = None
@@ -111,7 +115,7 @@ class AppConfig(BaseModel):
     heartbeat_file: str = ".comfy_supervisor/heartbeat"
     heartbeat_interval_s: float = 30.0
 
-    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    budget: BudgetLimits = Field(default_factory=BudgetLimits)
     supervisor: SupervisorConfig = Field(default_factory=SupervisorConfig)
     breaker: BreakerConfig = Field(default_factory=BreakerConfig)
 
