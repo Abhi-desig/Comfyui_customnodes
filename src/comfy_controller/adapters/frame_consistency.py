@@ -3,8 +3,8 @@
 The design doc requires sequences to be checked for "consistency across
 frames (product, colours, no flicker)", and the repair loop
 (`core/sequence.py`) says: regenerate frame N using N-1 as reference, then
-**QC the new frame N against both N-1 and N+1**. `JudgePort.judge()` (frozen,
-`ports.py`) only ever judges one frame in isolation -- it has no notion of
+**QC the new frame N against both N-1 and N+1**. `JudgePort.judge()`
+(`ports.py`) only ever judges one frame in isolation -- it has no notion of
 "compare to a neighbour" -- so "the product changed between frame 4 and 5"
 goes undetected today. This module fills that gap with cheap, deterministic,
 non-VLM signals cheap enough to run on every adjacent frame pair.

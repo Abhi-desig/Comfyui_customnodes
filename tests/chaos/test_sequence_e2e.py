@@ -140,7 +140,7 @@ async def test_sequence_frame_fails_qc_and_is_repaired_against_neighbours(tmp_pa
         judged = [paths for aid, paths in judge.calls if aid == asset_id]
         assert len(judged) == 5, f"expected 5 judge calls (4 initial + 1 repair re-check), got {len(judged)}"
         for paths in judged:
-            assert len(paths) == 1  # one frame per judge call -- JudgePort.judge() is frozen, no reference-frame arg
+            assert len(paths) == 1  # one frame per judge call -- JudgePort.judge() has no reference-frame arg
 
         # Frame 2 specifically was regenerated: its attempt count in the
         # planner's own bookkeeping is invisible from here, but the fact that

@@ -504,8 +504,8 @@ class _FakeChecker:
     """`calls` holds each method called and whether that was on the event loop's thread,
     where a long sequence would stop the heartbeat for minutes."""
 
-    def __init__(self, consistent: bool) -> None:
-        self.consistent = consistent
+    def __init__(self, consistent: bool, pairs_match: bool = True) -> None:
+        self.consistent, self.pairs_match = consistent, pairs_match
         self.calls: list[tuple[str, bool]] = []
 
     def _record(self, name: str) -> None:
@@ -518,7 +518,7 @@ class _FakeChecker:
 
     def check_pair(self, *_paths: Path, index_a: int, index_b: int) -> SimpleNamespace:
         self._record("check_pair")
-        return SimpleNamespace(passed=True)
+        return SimpleNamespace(passed=self.pairs_match, tripped_signals=["colour"])
 
 
 async def test_consistency_is_checked_off_the_event_loop(tmp_path):
@@ -544,6 +544,50 @@ async def test_rejudged_sequence_still_has_to_be_consistent(tmp_path, monkeypatc
         await asyncio.wait_for(runner.run(), timeout=10.0)
         assert await store.summary() == {state: 1}
         assert checker.calls == [("check_sequence", False)]
+        error = read_all_records(store)[0].last_error  # it was "failed: unspecified check"
+        assert consistent or error.exception_message == "every frame passed, but the frames don't match each other"
+    finally:
+        await store.close()
+
+
+async def test_a_repaired_frame_that_never_matches_its_neighbours_says_so_and_keeps_its_fix(tmp_path):
+    """The row blamed the check the frame had failed before its repair."""
+    judge = FakeJudge()
+    judge.queue_pass()  # frame 0
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="adjust_steps", delta=5))  # frame 1
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    runner.frame_consistency = _FakeChecker(consistent=True, pairs_match=False)
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=2)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert (rec.state, rec.last_verdict) == (AssetState.PARKED_APPROVAL, None)
+        assert rec.last_error.exception_message == "frame 1 still doesn't match the frames next to it after its last retry"
+        steps = [_sampler(g)["steps"] for g in comfy.graphs]
+        assert len(steps) > 3 and set(steps[2:]) == {25}
+        await store.accept("s0")
+    finally:
+        await store.close()
+
+
+async def test_a_stop_during_the_last_check_keeps_a_finished_sequence(tmp_path):
+    """It went back to retry_wait, and every good frame was made again."""
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db", concurrency=1)
+    checker = _FakeChecker(consistent=True)
+    loop = asyncio.get_running_loop()
+    done = checker.check_sequence
+
+    def stop_meanwhile(paths: list[Path]) -> SimpleNamespace:
+        loop.call_soon_threadsafe(runner.request_stop)
+        return done(paths)
+
+    checker.check_sequence = stop_meanwhile
+    runner.frame_consistency = checker
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=2)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert await store.summary() == {AssetState.SAVED: 1}
     finally:
         await store.close()
 

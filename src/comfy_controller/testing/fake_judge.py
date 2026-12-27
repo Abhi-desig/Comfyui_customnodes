@@ -1,5 +1,5 @@
-"""A scriptable fake `JudgePort` for other adapters/wave-1 code to build and
-test against without depending on claude_judge.py, PIL, numpy, or a real API
+"""A scriptable fake `JudgePort` to build and test
+against without depending on claude_judge.py, PIL, numpy, or a real API
 key.
 
 Usage:

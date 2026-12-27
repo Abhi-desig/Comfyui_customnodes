@@ -612,7 +612,7 @@ async def test_submit_front_true_jumps_the_queue(fake_comfy):
 
 
 async def _binary_then_text_ws_server() -> tuple[web.AppRunner, str]:
-    """A tiny standalone ws server (not FakeComfy — Wave 0 is frozen) that
+    """A tiny standalone ws server (not FakeComfy) that
     sends one binary preview-shaped frame before a normal text event, to
     prove ComfyHTTP's event loop survives interleaved binary frames."""
 

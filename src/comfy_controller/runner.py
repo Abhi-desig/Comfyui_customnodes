@@ -3,8 +3,7 @@
 This is the one place that knows about every port at once (`ComfyPort`,
 `StorePort`, `JudgePort`, `SupervisorPort`, `NotifierPort`) plus the pure
 core logic (`ErrorClassifier`, `RetryPolicy`, `CircuitBreaker`,
-`SequenceRepairPlanner`). Everything it depends on is
-frozen/Wave-1; this file only *orchestrates*.
+`SequenceRepairPlanner`). It only *orchestrates*.
 
 Concurrency model: N worker coroutines each loop `claim_next -> process`.
 A worker whose claimed asset's circuit-breaker partition is OPEN just waits
@@ -205,7 +204,7 @@ def read_all_records(store: object) -> list[AssetRecord]:
     read -- so the hot path never depends on scanning the whole table.
     Reporting is different: the morning report and the CLI's status/report/
     approve commands need every row, not just counts. Rather than widen the
-    frozen `StorePort` protocol for an admin-only need, duck-type onto
+    `StorePort` protocol for an admin-only need, duck-type onto
     `SQLiteStore`'s own connection (the only `StorePort` implementation this
     project has) and reuse its own row-mapping, so there is exactly one place
     that knows the row shape. Any other `StorePort` implementation just won't
@@ -348,7 +347,7 @@ class BatchRunner:
         self.retry_policy = retry_policy or RetryPolicy()
         self.classifier = classifier or DEFAULT_CLASSIFIER
         self.seq_planner = seq_planner or SequenceRepairPlanner()
-        # Optional: JudgePort.judge() (frozen) only ever sees one frame at a
+        # Optional: JudgePort.judge() only ever sees one frame at a
         # time, so nothing catches "the product changed between frame 4 and
         # 5" without this. None (the default) preserves prior behaviour
         # exactly -- wire one up (adapters/frame_consistency.py) to enable it.
@@ -1015,7 +1014,7 @@ class BatchRunner:
         """Raises JudgeUnavailable when the judge is still down."""
         asset, paths = rec.asset, rec.output_paths
         is_sequence = asset.kind is AssetKind.SEQUENCE
-        passed = True
+        passed, error = True, None
         for group in [[p] for p in paths] if is_sequence else [paths]:
             verdict = await self._judge_files(asset, group, prompt_id=rec.comfy_prompt_id or "")
             if verdict is None:
@@ -1025,8 +1024,11 @@ class BatchRunner:
                 break
         if passed and is_sequence and self.frame_consistency is not None and len(paths) >= 2:
             passed = not await asyncio.to_thread(self._check_sequence_consistency, asset, dict(enumerate(paths)), len(paths))
+            if not passed:
+                error = _judged_but_parked("every frame passed, but the frames don't match each other")
         await self.store.transition(
-            asset.id, AssetState.SAVED if passed else AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=paths
+            asset.id, AssetState.SAVED if passed else AssetState.PARKED_APPROVAL, verdict=None if error else verdict,
+            error=error, output_paths=paths,
         )
 
     # -------------------------------------------------------------- sequences
@@ -1036,12 +1038,12 @@ class BatchRunner:
         the sequence is fixed or parked.
 
         `QCCompare` (planner.py) asks to compare a regenerated frame against
-        its stable neighbours. `JudgePort.judge()` (frozen) takes one asset
+        its stable neighbours. `JudgePort.judge()` takes one asset
         plus its own image list -- it has no notion of "compare to a
         reference frame" -- so a `QCCompare` step is implemented as
         "re-judge this frame now that its neighbour has stabilised" via the
         same per-frame call, rather than a true pairwise diff. That is a
-        deliberate simplification forced by the frozen `JudgePort` signature.
+        deliberate simplification forced by the `JudgePort` signature.
         """
         asset = record.asset
         partition = asset.workflow
@@ -1062,7 +1064,8 @@ class BatchRunner:
 
         frame_paths: dict[int, str] = {}
         attempt_counts: dict[int, int] = {}  # QC regenerations only: the planner's retry budget
-        frame_verdicts: dict[int, QCVerdict] = {}  # the judge's latest rejection per frame
+        frame_verdicts: dict[int, QCVerdict] = {}  # frames the judge rejects as they are now
+        fixes: dict[int, FixProposal] = {}  # its latest fix per frame, kept once the frame passes
         failed_frames: set[int] = set()
         submissions: Counter[int] = Counter()  # every submit, so no two share a job_key
         tried: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)  # per frame, as in _process_single
@@ -1089,8 +1092,7 @@ class BatchRunner:
             # Every regeneration gets its own seed, so it can't return the pixels
             # that just failed; derived, so a rerun after a crash repeats it.
             seed = (_first_seed(record) or 0) + i + attempt_counts.get(i, 0) * _FRAME_RESEED_STEP
-            fix = frame_verdicts[i].fix if i in frame_verdicts else FixProposal()
-            patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
+            patched = _apply_qc_fix(graph, fixes.get(i, FixProposal()), asset=asset, seed=seed)
             if patched in tried[i]:
                 await park_frame(i, _SAME_IMAGE_AGAIN)
                 return False
@@ -1168,7 +1170,7 @@ class BatchRunner:
                 return
             if not verdict.passed:
                 failed_frames.add(i)
-                frame_verdicts[i] = verdict
+                frame_verdicts[i], fixes[i] = verdict, verdict.fix
                 _repeated_failure(failed_checks[i], verdict)
             if _judge_was_split(verdict):  # as for a single image: a person decides
                 rest = "" if i == frame_count - 1 else ", and the frames after it were never judged"
@@ -1179,11 +1181,6 @@ class BatchRunner:
             failed_frames |= await asyncio.to_thread(self._check_sequence_consistency, asset, frame_paths, frame_count)
 
         while True:
-            halt = await self._halt_reason()
-            if halt is not None:
-                await self._yield_claim_for_halt(record, halt, where="sequence_repair_loop")
-                return
-
             plan = self.seq_planner.plan(frame_count, failed_frames, attempt_counts)
             if plan.outcome == "fixed":
                 await self.store.transition(
@@ -1192,7 +1189,13 @@ class BatchRunner:
                 await self._mark_progress_and_check_milestones()
                 return
             if plan.outcome == "parked":
-                await park_frame(min(failed_frames), "was still rejected after its last retry")
+                i = min(failed_frames)
+                why = "was still rejected" if i in frame_verdicts else "still doesn't match the frames next to it"
+                await park_frame(i, f"{why} after its last retry")
+                return
+            halt = await self._halt_reason()  # only now: a finished sequence is kept, also on a stop
+            if halt is not None:
+                await self._yield_claim_for_halt(record, halt, where="sequence_repair_loop")
                 return
 
             for step in plan.steps:
@@ -1208,17 +1211,18 @@ class BatchRunner:
                         await self._mark_progress_and_check_milestones()
                         return
                     if not verdict.passed:
-                        frame_verdicts[step.frame_index] = verdict
+                        frame_verdicts[step.frame_index], fixes[step.frame_index] = verdict, verdict.fix
                         repeated = _repeated_failure(failed_checks[step.frame_index], verdict)
                         if repeated is not None or _judge_was_split(verdict):
                             await park_frame(step.frame_index, repeated or "split the judge's votes")
                             return
                         continue
                     failed_frames.discard(step.frame_index)
+                    frame_verdicts.pop(step.frame_index, None)
                     if self.frame_consistency is not None:
                         # Design doc: "QC the new frame N against both N-1 and
                         # N+1" -- `_judge_or_park` above only re-scores frame N
-                        # in isolation (JudgePort.judge() is frozen and has no
+                        # in isolation (JudgePort.judge() has no
                         # notion of a reference frame), so it can't see the
                         # frame having drifted from its now-stable neighbours.
                         # `step.against` is exactly that neighbour set.
