@@ -21,7 +21,7 @@ import pytest
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.sqlite_store import SQLiteStore
 from comfy_controller.adapters.comfy_http import ComfyHTTP
-from comfy_controller.core.policy import CircuitBreaker
+from comfy_controller.core.policy import CircuitBreaker, RetryDecision
 from comfy_controller.models import (
     Asset,
     AssetKind,
@@ -664,6 +664,47 @@ async def test_stop_during_a_breaker_wait_hands_the_claim_back_and_still_reports
         asset = Asset(id="a0", kind=kind, workflow=wf, frame_count=2)
         assert await asyncio.wait_for(runner.run([asset]), timeout=10.0) is False
         assert reports == [{AssetState.RETRY_WAIT: 1}]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(("kind", "generations"), [(AssetKind.SINGLE, 2), (AssetKind.SEQUENCE, 3)])
+async def test_same_check_failing_twice_parks_the_asset(tmp_path, kind, generations):
+    """C8: an image that kept failing one check used up every retry on it."""
+    judge = FakeJudge()
+    if kind is AssetKind.SEQUENCE:
+        judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))  # frame 0: another frame's failure
+    for _ in range(4):
+        judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        asset = Asset(id="a0", kind=kind, workflow=_workflow_json(tmp_path), frame_count=2)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert rec.state is AssetState.PARKED_APPROVAL
+        assert "failed the same check twice: anatomy_correct" in rec.last_error.exception_message
+        assert rec.last_verdict.failed_checks == ["anatomy_correct"]
+        assert len(rec.output_paths) == (1 if kind is AssetKind.SINGLE else 2)
+        assert comfy._n == generations
+    finally:
+        await store.close()
+
+
+async def test_failed_checks_are_counted_across_a_requeue_but_pseudo_checks_never(tmp_path):
+    """C8: the count survives an execution failure between the two rejections."""
+    judge = FakeJudge()
+    judge.queue_fail(name="_unsure", fix=FixProposal(action="reseed"))
+    judge.queue_fail(name="_unsure", fix=FixProposal(action="reseed"))
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    comfy = _ScriptedComfy(lambda pid, g: _oom(pid) if pid == "p4" else _saves_all(pid, g))
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    runner.retry_policy.next_action = lambda *_a, **_k: RetryDecision(True, 0.0)  # skip the 10 s backoff
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path))]), timeout=10.0)
+        assert read_all_records(store)[0].state is AssetState.PARKED_APPROVAL
+        assert comfy._n == 5
     finally:
         await store.close()
 

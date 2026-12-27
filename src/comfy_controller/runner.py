@@ -26,7 +26,7 @@ import random
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -315,6 +315,21 @@ def _needs_a_person(verdict: QCVerdict) -> bool:
     return "_low_confidence" in verdict.failed_checks or verdict.fix.action == "none"
 
 
+def _repeated_failure(counts: Counter[str], verdict: QCVerdict) -> ExecutionError | None:
+    """Add this verdict's failed checks to `counts`; the reason to park once
+    one has failed twice. `_`-prefixed pseudo-checks are about the judge, not
+    the image, so they don't count."""
+    counts.update({name for name in verdict.failed_checks if not name.startswith("_")})
+    repeated = sorted(name for name, n in counts.items() if n >= 2)
+    if not repeated:
+        return None
+    return ExecutionError(
+        prompt_id="",
+        exception_type="RepeatedCheckFailure",
+        exception_message=f"failed the same check twice: {', '.join(repeated)}",
+    )
+
+
 # ------------------------------------------------------------------ the runner
 
 
@@ -366,6 +381,10 @@ class BatchRunner:
         # once per asset is pure cost.
         self._graph_cache_errors: dict[str, str] = {}
         self._graph_cache_lock = threading.Lock()
+
+        # Per asset, how often each check failed. In memory only: a restart
+        # costs at most one extra regeneration before the asset is parked.
+        self._failed_checks: defaultdict[str, Counter[str]] = defaultdict(Counter)
 
         self._stop_event = asyncio.Event()
         self._stats_lock = asyncio.Lock()
@@ -668,9 +687,12 @@ class BatchRunner:
                 await self._mark_progress_and_check_milestones()
                 return
 
-            if _needs_a_person(verdict):
+            repeated = _repeated_failure(self._failed_checks[asset.id], verdict)
+            if repeated is not None or _needs_a_person(verdict):
+                del self._failed_checks[asset.id]  # an approved rerun starts clean
                 await self.store.transition(
-                    asset.id, AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=outcome.output_paths
+                    asset.id, AssetState.PARKED_APPROVAL, error=repeated, verdict=verdict,
+                    output_paths=outcome.output_paths,
                 )
                 await self._mark_progress_and_check_milestones()
                 return
@@ -996,6 +1018,7 @@ class BatchRunner:
             if not await generate_frame(i):
                 return
 
+        failed_checks: defaultdict[int, Counter[str]] = defaultdict(Counter)  # per frame
         failed_frames = set()
         for i in range(frame_count):
             verdict = await self._judge_or_park(asset, [frame_paths[i]], prompt_id="")
@@ -1004,6 +1027,7 @@ class BatchRunner:
             if not verdict.passed:
                 failed_frames.add(i)
                 frame_fixes[i] = verdict.fix
+                _repeated_failure(failed_checks[i], verdict)
 
         if self.frame_consistency is not None and frame_count >= 2:
             failed_frames |= self._check_sequence_consistency(asset, frame_paths, frame_count)
@@ -1039,6 +1063,15 @@ class BatchRunner:
                     if verdict is None:
                         return
                     if not verdict.passed:
+                        repeated = _repeated_failure(failed_checks[step.frame_index], verdict)
+                        if repeated is not None:
+                            repeated.exception_message = f"frame {step.frame_index} {repeated.exception_message}"
+                            await self.store.transition(
+                                asset.id, AssetState.PARKED_APPROVAL, error=repeated, verdict=verdict,
+                                output_paths=[frame_paths[i] for i in range(frame_count)],
+                            )
+                            await self._mark_progress_and_check_milestones()
+                            return
                         newly_failed.add(step.frame_index)
                         frame_fixes[step.frame_index] = verdict.fix
                     elif self.frame_consistency is not None:
@@ -1213,6 +1246,7 @@ class BatchRunner:
                     asset.id, AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=found.output_paths
                 )
             else:
+                _repeated_failure(self._failed_checks[asset.id], verdict)  # counts towards the limit
                 await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=verdict)
         else:
             error = found.error or ExecutionError(prompt_id=found.prompt_id, exception_message="unknown failure")
