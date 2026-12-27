@@ -81,10 +81,6 @@ _MAX_CALL_S = 600.0
 
 SPOT_CHECK_PERCENT = 5
 
-# By this many calls a model must have read the cached prompt at least once: the first
-# calls of a batch run side by side (workers x votes), so none of them can.
-_CACHE_WARM_CALLS = 20
-
 _FIX_ACTIONS_WITH_DELTA = {"adjust_steps", "adjust_strength"}
 
 
@@ -295,8 +291,6 @@ class CostTracker:
     cache_creation_tokens: int = 0
     total_usd: float = 0.0
     calls: int = 0
-    # model -> [calls, cache tokens written], until its first cache read or the warning below
-    _uncached: dict[str, list[int] | None] = field(default_factory=dict, repr=False)
 
     def record(self, model: str, usage: Any) -> None:
         rates = self.pricing.get(model)
@@ -335,22 +329,6 @@ class CostTracker:
             cache_creation_input_tokens=cache_creation,
             running_total_usd=round(self.total_usd, 4),
         )
-        uncached = self._uncached.setdefault(model, [0, 0])
-        if cache_read:
-            self._uncached[model] = None
-        elif uncached is not None:
-            uncached[0] += 1
-            uncached[1] += cache_creation
-            if uncached[0] == _CACHE_WARM_CALLS:
-                self._uncached[model] = None
-                if uncached[1]:
-                    # Every call pays double to write a prompt no call ever reads back, so
-                    # something in the "stable" system prompt must differ between calls.
-                    log.warning("judge.cache_read_zero", model=model, calls=uncached[0], tokens_written=uncached[1])
-                else:
-                    # Below a model's minimum length (512 to 4096 tokens) the API skips the cache and
-                    # charges the normal input price: nothing is wasted, and nothing is saved.
-                    log.info("judge.prompt_too_short_to_cache", model=model)
 
 
 # -------------------------------------------------------------------- helpers
