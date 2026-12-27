@@ -1,6 +1,6 @@
-"""`comfyctl plan`: will this manifest finish by the deadline, and what will it cost?
+"""`comfyctl plan`: will this manifest finish by the deadline and within the budgets, and what will it cost?
 
-Reads only the manifest, the rubric and the batch's own SQLite `run_log`/`assets`
+Reads only the manifest, the config, the rubric and the batch's own SQLite `run_log`/`assets`
 tables -- no network, no GPU. Per-job time is the GPU seconds ComfyUI reported (p50 and
 p90, because the tail is what overruns a deadline); a workflow with none recorded needs an
 explicit `--assume-seconds`, this module never invents one.
@@ -17,7 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .adapters.claude_judge import SPOT_CHECK_PERCENT, CostTracker, RubricConfig
+from .adapters.claude_judge import SPOT_CHECK_PERCENT, RubricConfig
+from .calibration import _PX_PER_TOKEN, call_cost
+from .config import BudgetConfig
 from .models import Asset, AssetKind
 
 MIN_CONFIDENT_SAMPLES = 5  # below this a p50/p90 is a rough guess, and is flagged as one
@@ -106,6 +108,7 @@ def build_plan(
     assume_seconds: float | None = None,
     gpu_hourly_rate: float | None = None,
     deadline_hours: float | None = None,
+    budget: BudgetConfig | None = None,
 ) -> Plan:
     if not assets:
         raise PlanError("no assets to plan for -- pass a non-empty manifest")
@@ -145,20 +148,18 @@ def build_plan(
     # times; controller concurrency does not shorten it.
     # shortcut: assumes judging overlaps generation, which needs concurrency > 1; add
     # judge time once run_log records it.
-    hours_p50 = sum(w.jobs * w.p50_s for w in workflows) / 3600.0
-    hours_p90 = sum(w.jobs * w.p90_s for w in workflows) / 3600.0
+    seconds_p50 = sum(w.jobs * w.p50_s for w in workflows)
+    seconds_p90 = sum(w.jobs * w.p90_s for w in workflows)
+    hours_p50, hours_p90 = seconds_p50 / 3600.0, seconds_p90 / 3600.0
 
-    # shortcut: token counts per judge call are assumed (plan never calls the API), cache-creation of the
-    # first call is ignored; replace with averages of logged usage once run_log records tokens.
+    # shortcut: tokens per judge call are calibration's assumptions, for a 1024x1024 image (plan never
+    # calls the API); replace with averages of logged usage once run_log records tokens.
     judge_calls = sum(w.jobs for w in workflows) * max(1, rubric.self_consistency_n)
 
     def cost(model: str) -> float:
-        tracker = CostTracker(pricing=rubric.pricing, cache_read_multiplier=rubric.cache_read_multiplier)
-        tracker.record(model, SimpleNamespace(
-            input_tokens=round(judge_calls * 1200), output_tokens=round(judge_calls * 350),
-            cache_read_input_tokens=round(judge_calls * 2500),
-        ))
-        return tracker.total_usd
+        if model not in rubric.pricing:
+            return 0.0
+        return judge_calls * call_cost(rubric, model, SimpleNamespace(tokens=1024 * 1024 // _PX_PER_TOKEN))
 
     judge_usd = judge_usd_low = cost(rubric.model)
     if rubric.first_tier_model:
@@ -177,6 +178,26 @@ def build_plan(
     else:
         verdict = "will_not_finish"
 
+    # A run stops at any of its budgets, so whatever is not done by then has to wait.
+    budget = budget or BudgetConfig()
+    for name, low, high, limit, amount in (
+        ("max_wall_clock_s", seconds_p50, seconds_p90, budget.max_wall_clock_s, "{:.0f}s"),
+        ("max_gpu_seconds", seconds_p50, seconds_p90, budget.max_gpu_seconds, "{:.0f}s"),
+        ("max_judge_usd", judge_usd_low, judge_usd, budget.max_judge_usd, "${:.2f}"),
+    ):
+        if limit is None or high < limit:
+            continue
+        certain = low >= limit
+        needs = " to ".join(dict.fromkeys((amount.format(low), amount.format(high))))
+        if certain:
+            verdict = "will_not_finish"
+        elif verdict != "will_not_finish":
+            verdict = "tight"
+        warnings.append(
+            f"budget: {name} {amount.format(limit)} {'will' if certain else 'may'} end the run early: "
+            f"this manifest needs about {needs}."
+        )
+
     return Plan(
         total_assets=len(assets), workflows=workflows, hours_p50=hours_p50, hours_p90=hours_p90,
         judge_calls=judge_calls, judge_usd=judge_usd, judge_usd_low=judge_usd_low,
@@ -186,7 +207,7 @@ def build_plan(
 
 
 def exit_code(plan: Plan) -> int:
-    """Non-zero only for "will not finish": "tight" (p50 fits, p90 doesn't) warns, it doesn't block."""
+    """Non-zero only for "will not finish": "tight" (the low estimate fits, the high one doesn't) warns, it doesn't block."""
     return 1 if plan.verdict == "will_not_finish" else 0
 
 
@@ -196,9 +217,9 @@ def plan_to_dict(plan: Plan) -> dict[str, Any]:
 
 _VERDICT_LABEL = {
     "comfortable": "FITS COMFORTABLY",
-    "tight": "TIGHT -- p50 fits, p90 does not",
+    "tight": "TIGHT -- the low estimate fits, the high one does not",
     "will_not_finish": "WILL NOT FINISH",
-    "no_deadline": "no --deadline / --hours given -- estimate only",
+    "no_deadline": "none (no --deadline / --hours given) -- estimate only",
 }
 
 
@@ -219,7 +240,8 @@ def render_text(plan: Plan) -> str:
         lines.append(f"judge cost estimate: ${plan.judge_usd:.2f} ({plan.judge_calls:.0f} API call(s), assumed tokens)")
     gpu = f"${plan.gpu_usd:.2f} at p90" if plan.gpu_usd is not None else "n/a (pass --gpu-hourly-rate)"
     lines.append(f"gpu cost estimate: {gpu}")
-    deadline = f"{plan.deadline_hours:.2f}h from now: " if plan.deadline_hours is not None else ""
-    lines.append(f"DEADLINE {deadline}{_VERDICT_LABEL[plan.verdict]}")
+    if plan.deadline_hours is not None:
+        lines.append(f"deadline: {plan.deadline_hours:.2f}h from now")
+    lines.append(f"VERDICT {_VERDICT_LABEL[plan.verdict]}")
     lines += [f"WARNING {w}" for w in plan.warnings]
     return "\n".join(lines)

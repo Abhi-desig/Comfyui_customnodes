@@ -21,6 +21,7 @@ import yaml
 from comfy_controller import cli
 from comfy_controller.adapters.claude_judge import RubricConfig
 from comfy_controller.adapters.sqlite_store import SQLiteStore
+from comfy_controller.config import BudgetConfig
 from comfy_controller.models import Asset, AssetKind
 from comfy_controller.planner import (
     PlanError,
@@ -235,10 +236,10 @@ def test_judge_cost_arithmetic(tmp_path):
     db_path = _make_db(tmp_path)
     assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(2)]
     plan = build_plan(assets, db_path=db_path, rubric=_rubric(), assume_seconds=10.0)
-    # 2 jobs x self-consistency 3 = 6 calls; per call 1200 in @ $3 + 350 out @ $15
-    # + 2500 cache-read @ $3 x 0.1, per million tokens.
+    # 2 jobs x self-consistency 3 = 6 calls. A call is priced as calibration prices it:
+    # 1500 tokens of text and 1398 for a 1024x1024 image @ $3, 700 of reply @ $15.
     assert plan.judge_calls == 6
-    assert plan.judge_usd == pytest.approx(6 * (1200 * 3.0 + 350 * 15.0 + 2500 * 3.0 * 0.1) / 1e6)
+    assert plan.judge_usd == pytest.approx(6 * ((1500 + 1398) * 3.0 + 700 * 15.0) / 1e6)
 
 
 def test_two_tiers_give_a_cost_range(tmp_path):
@@ -250,12 +251,12 @@ def test_two_tiers_give_a_cost_range(tmp_path):
     object.__setattr__(rubric, "first_tier_model", "cheap")  # what from_yaml does once a model is approved
     plan = build_plan([Asset(id=f"a{i}", workflow="wf.json") for i in range(1000)], db_path=db_path, rubric=rubric, assume_seconds=10.0)
 
-    top = 3000 * (1200 * 3.0 + 350 * 15.0 + 2500 * 3.0 * 0.1) / 1e6  # $28.80
+    top = 3000 * ((1500 + 1398) * 3.0 + 700 * 15.0) / 1e6  # $57.58
     assert plan.judge_usd_low == pytest.approx(top / 10 + top * 0.05)  # only the 5% spot check
     assert plan.judge_usd == pytest.approx(top / 10 + top)  # the second model looks at every image
     assert plan.judge_calls == 6000
     text = render_text(plan)
-    assert "judge cost estimate: $4.32 - $31.68" in text and "up to 6000 API call(s)" in text
+    assert "judge cost estimate: $8.64 - $63.34" in text and "up to 6000 API call(s)" in text
 
 
 def test_missing_pricing_warns_and_costs_zero(tmp_path):
@@ -348,6 +349,35 @@ def test_deadline_verdict_tight_when_p50_fits_but_p90_does_not(tmp_path):
     assert exit_code(plan) == 0  # tight does not gate an automated start, only will_not_finish does
 
 
+@pytest.mark.parametrize(
+    ("budget", "verdict", "warning"),
+    [
+        ({}, "comfortable", None),
+        ({"max_wall_clock_s": 1001, "max_gpu_seconds": 1001, "max_judge_usd": 1.0}, "comfortable", None),
+        ({"max_wall_clock_s": 1000}, "will_not_finish", "max_wall_clock_s"),  # a run stops AT its limit
+        ({"max_gpu_seconds": 500}, "will_not_finish", "max_gpu_seconds"),
+        ({"max_judge_usd": 0.10}, "will_not_finish", "max_judge_usd"),  # 30 calls at $0.0192
+    ],
+)
+def test_a_budget_that_ends_the_run_early_is_in_the_verdict(tmp_path, budget, verdict, warning):
+    assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(10)]
+    args = dict(db_path=_make_db(tmp_path), rubric=_rubric(), assume_seconds=100.0, budget=BudgetConfig(**budget))
+    plan = build_plan(assets, deadline_hours=8.0, **args)
+    assert (plan.verdict, exit_code(plan)) == (verdict, int(verdict == "will_not_finish"))
+    assert [w.split()[1] for w in plan.warnings if w.startswith("budget:")] == ([warning] if warning else [])
+    # Without a deadline a budget can still end the run.
+    assert exit_code(build_plan(assets, **args)) == exit_code(plan)
+
+
+def test_a_budget_only_the_high_estimate_exceeds_is_tight(tmp_path):
+    db_path = _make_db(tmp_path)
+    _seed(db_path, [10.0] * 8 + [500.0, 1000.0])  # p50 10 s, p90 550 s
+    plan = build_plan([Asset(id="new0", workflow="wf.json")], db_path=db_path, rubric=_rubric(),
+                      deadline_hours=8.0, budget=BudgetConfig(max_gpu_seconds=100))
+    assert (plan.verdict, exit_code(plan)) == ("tight", 0)
+    assert "may end the run early" in render_text(plan)
+
+
 def test_no_deadline_given_reports_estimate_only(tmp_path):
     db_path = _make_db(tmp_path)
     plan = build_plan([Asset(id="a0", workflow="wf.json")], db_path=db_path, rubric=_rubric(), assume_seconds=10.0)
@@ -372,7 +402,7 @@ def test_render_text_contains_key_sections(tmp_path):
     )
     text = render_text(plan)
     for needle in ("comfyctl plan", "wf.json", "wall-clock estimate", "judge cost estimate",
-                   "gpu cost estimate", "DEADLINE", "FITS COMFORTABLY"):
+                   "gpu cost estimate", "deadline: 1.00h from now", "VERDICT FITS COMFORTABLY"):
         assert needle in text
 
 
@@ -428,6 +458,15 @@ def test_cmd_plan_end_to_end(tmp_path, capsys):
     assert code == 0
     assert data["workflows"][0]["workflow"] == str(wf)
     assert data["verdict"] == "no_deadline"
+
+
+def test_cmd_plan_obeys_the_budget_in_the_config(tmp_path, capsys):
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(_write_workflow(tmp_path))}]))
+    config = _write_config(tmp_path)
+    config.write_text(config.read_text() + "budget: {max_gpu_seconds: 20}\n")
+    assert cli.main(["plan", "--config", str(config), str(manifest), "--assume-seconds", "30", "--hours", "8"]) == 1
+    assert "VERDICT WILL NOT FINISH" in capsys.readouterr().out
 
 
 def test_cmd_plan_refuses_a_missing_rubric(tmp_path, capsys):

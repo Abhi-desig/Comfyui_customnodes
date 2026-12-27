@@ -199,16 +199,18 @@ comfyctl plan --config /etc/comfy-controller/controller.yaml /etc/comfy-controll
 
 It estimates wall-clock time, judge spend, and GPU cost from the batch's own
 `run_log` history (p50 *and* p90 GPU seconds per job, and how often the judge had
-images made again), then prints a verdict against `--deadline HH:MM` (or `--hours N`):
-**fits comfortably**, **tight** (the p50 estimate clears it, the p90 tail
-doesn't), or **will not finish**. Wall time is the serial sum of GPU times:
+images made again), then prints a verdict against `--deadline HH:MM` (or `--hours N`)
+and the limits under `budget:` in the config, which end a run early:
+**fits comfortably**, **tight** (the p50 estimate clears them, the p90 tail
+doesn't), or **will not finish**. A warning names each budget that is too small. Wall time is the serial sum of GPU times:
 one ComfyUI runs one job at a time, so `concurrency` does not shorten that sum.
 Judging time is not included. It normally overlaps the next job's generation,
 but with `concurrency: 1` the GPU waits for each verdict, so the run takes
 longer than the estimate and a "fits" can be wrong. For single images, jobs repeated
 after an error or a crash are not in the retry rate either, so after a run with many
 errors the plan is too hopeful.
-Judge spend uses assumed per-call token counts (`plan` never calls the API).
+Judge spend uses the same assumed token counts as the calibration command, for
+1024x1024 images; larger ones cost more (`plan` never calls the API).
 
 A workflow with no track record yet has no duration to measure, so `plan`
 refuses to guess one -- pass `--assume-seconds` explicitly. The same goes for a
