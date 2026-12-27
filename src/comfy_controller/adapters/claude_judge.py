@@ -76,7 +76,7 @@ _NO_BRIEF = (
 # and a worker waiting past the dead-man's heartbeat limit (20 min) gets the box torn down.
 _MAX_CALL_S = 600.0
 
-_SPOT_CHECK_PERCENT = 5
+SPOT_CHECK_PERCENT = 5
 
 _FIX_ACTIONS_WITH_DELTA = {"adjust_steps", "adjust_strength"}
 
@@ -330,7 +330,7 @@ def _brief_block(asset: Asset) -> str:
 
 def _is_spot_checked(asset_id: str) -> bool:
     """The same images every time, so a restarted or repeated run agrees with itself."""
-    return int(hashlib.sha256(asset_id.encode()).hexdigest(), 16) % 100 < _SPOT_CHECK_PERCENT
+    return int(hashlib.sha256(asset_id.encode()).hexdigest(), 16) % 100 < SPOT_CHECK_PERCENT
 
 
 def build_client(api_key: str) -> anthropic.AsyncAnthropic:

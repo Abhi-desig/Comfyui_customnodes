@@ -241,6 +241,23 @@ def test_judge_cost_arithmetic(tmp_path):
     assert plan.judge_usd == pytest.approx(6 * (1200 * 3.0 + 350 * 15.0 + 2500 * 3.0 * 0.1) / 1e6)
 
 
+def test_two_tiers_give_a_cost_range(tmp_path):
+    db_path = _make_db(tmp_path)
+    rubric = _rubric(pricing={
+        "claude-opus-5": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
+        "cheap": {"input_per_mtok": 0.3, "output_per_mtok": 1.5},
+    })
+    object.__setattr__(rubric, "first_tier_model", "cheap")  # what from_yaml does once a model is approved
+    plan = build_plan([Asset(id=f"a{i}", workflow="wf.json") for i in range(1000)], db_path=db_path, rubric=rubric, assume_seconds=10.0)
+
+    top = 3000 * (1200 * 3.0 + 350 * 15.0 + 2500 * 3.0 * 0.1) / 1e6  # $28.80
+    assert plan.judge_usd_low == pytest.approx(top / 10 + top * 0.05)  # only the 5% spot check
+    assert plan.judge_usd == pytest.approx(top / 10 + top)  # the second model looks at every image
+    assert plan.judge_calls == 6000
+    text = render_text(plan)
+    assert "judge cost estimate: $4.32 - $31.68" in text and "up to 6000 API call(s)" in text
+
+
 def test_missing_pricing_warns_and_costs_zero(tmp_path):
     db_path = _make_db(tmp_path)
     plan = build_plan(

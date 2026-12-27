@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .adapters.claude_judge import CostTracker, RubricConfig
+from .adapters.claude_judge import SPOT_CHECK_PERCENT, CostTracker, RubricConfig
 from .models import Asset, AssetKind
 
 MIN_CONFIDENT_SAMPLES = 5  # below this a p50/p90 is a rough guess, and is flagged as one
@@ -58,7 +58,8 @@ class Plan:
     hours_p50: float
     hours_p90: float
     judge_calls: float
-    judge_usd: float
+    judge_usd: float  # with two tiers: if the second model has to look at every image
+    judge_usd_low: float  # with two tiers: if it only does the spot checks; otherwise the same
     gpu_usd: float | None
     deadline_hours: float | None
     verdict: str  # comfortable | tight | will_not_finish | no_deadline
@@ -150,11 +151,20 @@ def build_plan(
     # shortcut: token counts per judge call are assumed (plan never calls the API), cache-creation of the
     # first call is ignored; replace with averages of logged usage once run_log records tokens.
     judge_calls = sum(w.jobs for w in workflows) * max(1, rubric.self_consistency_n)
-    tracker = CostTracker(pricing=rubric.pricing, cache_read_multiplier=rubric.cache_read_multiplier)
-    tracker.record(rubric.model, SimpleNamespace(
-        input_tokens=round(judge_calls * 1200), output_tokens=round(judge_calls * 350),
-        cache_read_input_tokens=round(judge_calls * 2500),
-    ))
+
+    def cost(model: str) -> float:
+        tracker = CostTracker(pricing=rubric.pricing, cache_read_multiplier=rubric.cache_read_multiplier)
+        tracker.record(model, SimpleNamespace(
+            input_tokens=round(judge_calls * 1200), output_tokens=round(judge_calls * 350),
+            cache_read_input_tokens=round(judge_calls * 2500),
+        ))
+        return tracker.total_usd
+
+    judge_usd = judge_usd_low = cost(rubric.model)
+    if rubric.first_tier_model:
+        first = cost(rubric.first_tier_model)
+        judge_usd, judge_usd_low = first + judge_usd, first + judge_usd * SPOT_CHECK_PERCENT / 100
+        judge_calls *= 2
     if rubric.model not in rubric.pricing:
         warnings.append(f"no `pricing:` entry for model {rubric.model!r} -- judge cost reads $0 (unknown, not free).")
 
@@ -169,7 +179,7 @@ def build_plan(
 
     return Plan(
         total_assets=len(assets), workflows=workflows, hours_p50=hours_p50, hours_p90=hours_p90,
-        judge_calls=judge_calls, judge_usd=tracker.total_usd,
+        judge_calls=judge_calls, judge_usd=judge_usd, judge_usd_low=judge_usd_low,
         gpu_usd=hours_p90 * gpu_hourly_rate if gpu_hourly_rate is not None else None,
         deadline_hours=deadline_hours, verdict=verdict, warnings=warnings,
     )
@@ -200,7 +210,13 @@ def render_text(plan: Plan) -> str:
             f"p50 {w.p50_s:.0f}s  p90 {w.p90_s:.0f}s  (n={w.samples})"
         )
     lines.append(f"wall-clock estimate (one GPU, judging not included): {plan.hours_p50:.2f}h p50 - {plan.hours_p90:.2f}h p90")
-    lines.append(f"judge cost estimate: ${plan.judge_usd:.2f} ({plan.judge_calls:.0f} API call(s), assumed tokens)")
+    if plan.judge_usd_low < plan.judge_usd:
+        lines.append(
+            f"judge cost estimate: ${plan.judge_usd_low:.2f} - ${plan.judge_usd:.2f} (two models: the more the cheaper "
+            f"one fails, the more it costs; up to {plan.judge_calls:.0f} API call(s), assumed tokens)"
+        )
+    else:
+        lines.append(f"judge cost estimate: ${plan.judge_usd:.2f} ({plan.judge_calls:.0f} API call(s), assumed tokens)")
     gpu = f"${plan.gpu_usd:.2f} at p90" if plan.gpu_usd is not None else "n/a (pass --gpu-hourly-rate)"
     lines.append(f"gpu cost estimate: {gpu}")
     deadline = f"{plan.deadline_hours:.2f}h from now: " if plan.deadline_hours is not None else ""
