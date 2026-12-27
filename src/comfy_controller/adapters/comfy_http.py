@@ -80,24 +80,50 @@ def validate_filename_prefix(filename_prefix: str) -> str:
     return filename_prefix
 
 
+# Where ComfyUI's own nodes (nodes.py, comfy_extras/nodes_custom_sampler.py) keep a noise seed.
+_SEED_INPUTS = {
+    "KSampler": "seed", "KSamplerAdvanced": "noise_seed", "SamplerCustom": "noise_seed", "RandomNoise": "noise_seed",
+}
+
+
+def seed_inputs(graph: dict[str, Any]) -> list[tuple[str, str]]:
+    """(node id, input name) of every seed that changes the image: each core
+    node that adds noise. `add_noise` off (a refiner finishing another
+    sampler's image) leaves the seed nothing to do, so those don't count.
+
+    Setting them, `patch_graph` writes the number into the node itself, also
+    over a link to another node. All of them change, so it doesn't matter which
+    sampler comes first or makes the saved image. The first in the file gets
+    exactly the asked seed; inputs that were equal (or linked to the same node)
+    stay equal, and different ones stay different, because the same noise twice
+    can spoil a second pass.
+
+    shortcut: custom samplers are not known here; add them to `_SEED_INPUTS`
+    once a real workflow needs one."""
+    return [
+        (node_id, _SEED_INPUTS[node["class_type"]])
+        for node_id, node in graph.items()
+        if isinstance(node, dict) and node.get("class_type") in _SEED_INPUTS
+        and (node.get("inputs") or {}).get("add_noise") not in ("disable", False)
+    ]
+
+
 def patch_graph(
     graph: dict[str, Any],
     *,
     seed: int | None = None,
     prompt_text: str | None = None,
     filename_prefix: str | None = None,
-    seed_node: str | None = None,
     prompt_node: str | None = None,
     filename_prefix_node: str | None = None,
 ) -> dict[str, Any]:
     """Return a patched deep copy of an API-format graph. Never mutates `graph`.
 
     Each of `seed` / `prompt_text` / `filename_prefix` is applied only when
-    given (None = leave alone), targeting the first node matching the
-    conventional `class_type` (KSampler / CLIPTextEncode) unless the matching
-    `*_node` override names an explicit node id — needed the moment a graph
-    has more than one node of that type, e.g. separate positive/negative
-    CLIPTextEncode nodes.
+    given (None = leave alone). `seed_inputs` says where the seed goes. The
+    prompt goes to the first CLIPTextEncode unless `prompt_node` names an
+    explicit node id — needed the moment a graph has more than one, e.g.
+    separate positive/negative CLIPTextEncode nodes.
 
     `filename_prefix` is the exception: it is applied to EVERY `SaveImage`
     node (unless `filename_prefix_node` names one explicitly). A graph that
@@ -128,9 +154,13 @@ def patch_graph(
         ]
 
     if seed is not None:
-        node = _target("KSampler", seed_node)
-        if node is not None:
-            node.setdefault("inputs", {})["seed"] = seed
+        originals: list[Any] = []
+        for node_id, name in seed_inputs(patched):
+            inputs = patched[node_id].setdefault("inputs", {})
+            original = inputs.get(name)
+            if original not in originals:
+                originals.append(original)
+            inputs[name] = seed + originals.index(original)
 
     if prompt_text is not None:
         node = _target("CLIPTextEncode", prompt_node)

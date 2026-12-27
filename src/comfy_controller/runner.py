@@ -280,9 +280,7 @@ def _apply_qc_fix(
             # The first CLIPTextEncode could be the negative: leave the prompt alone.
             log.warning("prompt.no_positive_text_node", asset_id=asset.id, workflow=asset.workflow)
             prompt_text = None
-    patched = patch_graph(
-        graph, seed=seed, prompt_text=prompt_text, seed_node=sampler_id, prompt_node=prompt_node
-    )
+    patched = patch_graph(graph, seed=seed, prompt_text=prompt_text, prompt_node=prompt_node)
 
     if fix.action in ("adjust_steps", "adjust_strength") and fix.delta is not None:
         if sampler_id is not None:

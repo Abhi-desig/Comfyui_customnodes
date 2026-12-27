@@ -907,6 +907,25 @@ async def test_no_graph_is_ever_sent_twice_after_a_rejection(tmp_path, deltas, f
         await store.close()
 
 
+async def test_a_flux_workflow_gets_a_new_seed_after_a_rejection(tmp_path):
+    """H12: it has no KSampler, so every retry was the same paid job again."""
+    wf = tmp_path / "flux.json"
+    wf.write_text(json.dumps({
+        "1": {"class_type": "RandomNoise", "inputs": {"noise_seed": 1}},
+        "2": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["1", 0]}},
+    }))
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=str(wf), seed=7)]), timeout=10.0)
+        first, second = (g["1"]["inputs"]["noise_seed"] for g in comfy.graphs)
+        assert first == 7 != second
+    finally:
+        await store.close()
+
+
 async def test_requeued_asset_carries_on_from_its_last_fix(tmp_path):
     """H12, single images: a stop during a repair forgot the fix, so the next
     claim remade the image already rejected."""

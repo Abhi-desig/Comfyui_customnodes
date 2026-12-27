@@ -102,6 +102,35 @@ def test_patch_graph_explicit_node_id_override_for_ambiguous_class_type():
     assert overridden["11"]["inputs"]["text"] == "new negative"
 
 
+def _node(class_type: str, **inputs: Any) -> dict[str, Any]:
+    return {"class_type": class_type, "inputs": inputs}
+
+
+@pytest.mark.parametrize(
+    ("graph", "seeds"),
+    [
+        ({"1": _node("KSamplerAdvanced", add_noise="enable", noise_seed=1)}, {"1": 50}),
+        ({"1": _node("SamplerCustom", add_noise=True, noise_seed=1)}, {"1": 50}),
+        ({"1": _node("RandomNoise", noise_seed=1), "2": _node("SamplerCustomAdvanced", noise=["1", 0])}, {"1": 50}),
+        # A linked seed is replaced by the number.
+        ({"1": _node("KSampler", seed=["5", 0]), "5": _node("PrimitiveInt", value=9)}, {"1": 50}),
+        # Hi-res fix: both passes change; different noise stays different, a shared seed stays shared.
+        ({"1": _node("KSampler", seed=1), "2": _node("KSampler", seed=2)}, {"1": 50, "2": 51}),
+        ({"1": _node("KSampler", seed=["5", 0]), "2": _node("KSampler", seed=["5", 0])}, {"1": 50, "2": 50}),
+        # A refiner adds no noise, so its seed does nothing, whichever comes first.
+        ({"2": _node("KSamplerAdvanced", add_noise="disable", noise_seed=0),
+          "1": _node("KSamplerAdvanced", add_noise="enable", noise_seed=1)}, {"1": 50}),
+        ({"1": _node("SamplerCustom", add_noise=False, noise_seed=1)}, {}),
+        ({"1": _node("DisableNoise"), "2": _node("SamplerCustomAdvanced", noise=["1", 0])}, {}),
+    ],
+)
+def test_seed_reaches_every_core_node_that_adds_noise(graph, seeds):
+    """H12: without a KSampler no seed was set, so a retry made the rejected image again."""
+    patched = patch_graph(graph, seed=50)
+    changed = {i: n["inputs"] for i, n in patched.items() if n != graph[i]}
+    assert {i: inputs.get("noise_seed", inputs.get("seed")) for i, inputs in changed.items()} == seeds
+
+
 def test_graph_hash_stable_and_order_independent():
     reordered = {k: SAMPLE_GRAPH[k] for k in reversed(list(SAMPLE_GRAPH))}
     assert graph_hash(SAMPLE_GRAPH) == graph_hash(reordered)
