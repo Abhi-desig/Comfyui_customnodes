@@ -1143,6 +1143,7 @@ class BatchRunner:
         for i in range(frame_count):
             verdict = await self._judge_or_park(asset, [frame_paths[i]], prompt_id="", all_paths=all_frames())
             if verdict is None:
+                await self._mark_progress_and_check_milestones()
                 return
             if not verdict.passed:
                 failed_frames.add(i)
@@ -1183,6 +1184,7 @@ class BatchRunner:
                         asset, [frame_paths[step.frame_index]], prompt_id="", all_paths=all_frames()
                     )
                     if verdict is None:
+                        await self._mark_progress_and_check_milestones()
                         return
                     if not verdict.passed:
                         repeated = _repeated_failure(failed_checks[step.frame_index], verdict)

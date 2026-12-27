@@ -441,6 +441,34 @@ async def test_judge_still_down_ends_each_pass_early_and_obeys_a_stop(tmp_path, 
     assert await rejudge_calls("stopped.db", (60.0,)) == 0
 
 
+@pytest.mark.parametrize("kind", list(AssetKind))
+@pytest.mark.parametrize("verdicts_before", [0, 1])  # 1: down again when a repaired image is judged
+async def test_an_asset_the_judge_missed_counts_as_done_once(tmp_path, monkeypatch, kind, verdicts_before):
+    """A sequence that ended JUDGE_UNAVAILABLE never counted as progress."""
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0,))
+    judge = FakeJudge()
+    if verdicts_before:
+        judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    judge.queue_unavailable()
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), judge, tmp_path / "s.db", concurrency=1)
+    done_when_rejudged: list[int] = []
+    rejudge = runner._rejudge
+
+    async def spy(rec) -> None:
+        done_when_rejudged.append(runner._done_count)
+        await rejudge(rec)
+
+    runner._rejudge = spy
+    try:
+        asset = Asset(id="a0", kind=kind, workflow=_workflow_json(tmp_path), frame_count=1)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert await store.summary() == {AssetState.SAVED: 1}
+        assert done_when_rejudged == [1]
+        assert runner._done_count == 1  # and the re-judge doesn't count it again
+    finally:
+        await store.close()
+
+
 async def _leave_unjudged(store: SQLiteStore, asset: Asset, output_paths: list[str]) -> None:
     """A row an earlier run left JUDGE_UNAVAILABLE."""
     await store.load_batch([asset])
