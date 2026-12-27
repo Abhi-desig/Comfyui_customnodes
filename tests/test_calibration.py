@@ -179,6 +179,27 @@ def test_approval_of_a_model_not_in_this_run_is_kept(tmp_path: Path, capsys: pyt
     assert f"still approves {DEAR}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("blind", [(), (CHEAP,)])
+def test_unanswered_images_block_approval(tmp_path: Path, capsys: pytest.CaptureFixture[str], blind: tuple[str, ...]) -> None:
+    """One vote short on the last image, from the model that would otherwise be decided next."""
+    s = Setup(tmp_path)
+    s.out.write_text("model: from an earlier run\n")
+    short = DEAR if blind else CHEAP
+
+    assert s.run(FakeClient(s.truth, blind=blind, refuse_after={short: 55 * 3 - 1}), "--yes") == 1
+
+    assert s.out.read_text() == "model: from an earlier run\n"
+    assert f"{short} did not answer for 1 images: 54.png" in capsys.readouterr().out
+
+
+def test_unanswered_images_of_a_dearer_model_do_not_matter(tmp_path: Path) -> None:
+    s = Setup(tmp_path)
+
+    assert s.run(FakeClient(s.truth, refuse_after={DEAR: 10}), "--yes") == 0
+
+    assert yaml.safe_load(s.out.read_text())["model"] == CHEAP
+
+
 def test_too_few_failures_is_unknown_not_a_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     s = Setup(tmp_path, failures=21)
 

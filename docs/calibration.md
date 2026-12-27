@@ -100,6 +100,11 @@ The cheapest model that is OK on every check is saved to
 nothing and exits with code 1. (Code 2 means there was something to fix, such
 as the CSV.)
 
+If a model leaves some images unanswered and no cheaper model is already OK,
+nothing is decided: the command names those images, exits with code 1 and
+leaves any existing file alone. Run it again. If the same images keep failing
+(a model can refuse one), remove those rows from the CSV.
+
 If that file already approves one of the models you just ran, and no model
 qualifies this time, the file is deleted: the approval no longer holds. This
 also happens when the new CSV simply has too few images, so don't use `--yes`

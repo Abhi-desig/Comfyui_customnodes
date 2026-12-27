@@ -282,8 +282,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
             client = build_client(api_key)
         asyncio.run(collect_votes(todo, rubric, client, votes, cache_path))
 
-    chosen = None
-    for model in models:
+    chosen = blocked = None
+    for model in models:  # cheapest first
         answers = [(i, votes[i.key, model, version][:n]) for i in images]
         answers = [(i, v) for i, v in answers if len(v) == n]
         rows = {check: measure(check, answers) for check in checks}
@@ -293,8 +293,19 @@ def run(args: argparse.Namespace, client: Any) -> int:
             missed = _cell(r["missed"], r["human_failures"], r["miss_rate_95"])
             rejected = _cell(r["false_rejects"], r["human_passes"], r["false_reject_rate_95"])
             print(f"  {check:24}{missed:24}{rejected:24}{problem_with(r, args.target) or 'OK'}")
-        if chosen is None and not any(problem_with(r, args.target) for r in rows.values()):
+        if chosen or blocked:
+            continue
+        # Refused images are often the hard ones, so numbers without them flatter the model.
+        if unanswered := [i.path.name for i in images if len(votes[i.key, model, version]) < n]:
+            blocked = model, unanswered
+        elif not any(problem_with(r, args.target) for r in rows.values()):
             chosen = model, len(answers), rows
+
+    if blocked:
+        model, unanswered = blocked
+        print(f"\n{model} did not answer for {len(unanswered)} images: {', '.join(unanswered)}")
+        print("Nothing was decided. Run the same command again, or remove those rows if they keep failing.")
+        return 1
 
     out = args.rubric.parent / "judge_calibration.yaml"
     if chosen is None:
