@@ -540,6 +540,8 @@ class BatchRunner:
                 raise
             except Exception as exc:  # noqa: BLE001 - one bad asset must never kill a worker
                 log.exception("worker.unhandled_exception", asset_id=record.asset.id, worker=worker_id)
+                # If this was the breaker's one test job, everyone else waits for its result.
+                self.breaker.record_failure(record.asset.workflow, ErrorClass.UNKNOWN)
                 with contextlib.suppress(Exception):
                     terminal = (
                         AssetState.PARKED_APPROVAL

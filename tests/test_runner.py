@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import os
 import sys
 import time
@@ -1133,6 +1134,32 @@ async def test_a_breaker_wait_keeps_the_heartbeat_fresh(tmp_path):
         await store.load_batch([Asset(id="a0", workflow="w.json")])
         assert await runner._await_breaker(await store.claim_next())
         assert heartbeat.exists()
+    finally:
+        await store.close()
+
+
+async def test_a_test_job_that_dies_unexpectedly_does_not_block_its_workflow(tmp_path):
+    """Nothing told the breaker, so the other assets waited for the test job's
+    result for ever, with a fresh heartbeat."""
+    wf = _workflow_json(tmp_path)
+    breaker = CircuitBreaker(now=time.monotonic, failure_threshold=1, cooldown_s=0.0)
+    breaker.record_failure(wf, ErrorClass.TEMPORARY)
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db", breaker=breaker)
+    runner._sleep = lambda _s: asyncio.sleep(0)
+    record_submission, calls = store.record_submission, 0
+
+    async def locked_once(*args: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        await record_submission(*args)
+
+    store.record_submission = locked_once
+    try:
+        assets = [Asset(id=f"a{i}", workflow=wf) for i in range(4)]
+        assert await asyncio.wait_for(runner.run(assets), timeout=10.0)
+        assert await store.summary() == {AssetState.SKIPPED_REVIEW: 1, AssetState.SAVED: 3}
     finally:
         await store.close()
 
