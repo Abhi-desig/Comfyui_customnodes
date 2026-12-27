@@ -29,6 +29,7 @@ from PIL import Image
 
 from .adapters import prefilter
 from .adapters.claude_judge import ClaudeJudge, CostTracker, RubricConfig, build_client
+from .config import ConfigError
 from .models import Asset
 from .ports import JudgeUnavailable
 
@@ -95,10 +96,11 @@ def load_labels(csv_path: Path, required: list[str]) -> list[LabelledImage]:
         path = csv_path.parent / name
         try:
             with Image.open(path) as img:
+                img.load()  # a half-copied file only fails here
                 width, height = img.size
             content = path.read_bytes()
-        except OSError:
-            problems.append(f'row {number}: cannot open the image "{name}" (looked for {path})')
+        except OSError as exc:
+            problems.append(f'row {number}: cannot open the image "{name}" ({exc})')
             continue
         brief = row.get("brief", "")
         key = hashlib.sha256(content + b"\0" + brief.encode()).hexdigest()
@@ -246,10 +248,11 @@ def call_cost(rubric: RubricConfig, model: str, image: LabelledImage) -> float:
 def run(args: argparse.Namespace, client: Any) -> int:
     if not 0 < args.target < 1:
         raise CalibrationError("--target must be between 0 and 1, for example 0.15")
-    rubric = RubricConfig.from_yaml(args.rubric)
+    try:
+        rubric = RubricConfig.from_yaml(args.rubric)
+    except yaml.YAMLError as exc:
+        raise CalibrationError(f"{args.rubric} is not valid YAML: {exc}") from exc
     checks = [c.name for c in rubric.checks if c.required]
-    if not checks:
-        raise CalibrationError(f"{args.rubric} has no required checks, so there is nothing to measure")
     models = list(dict.fromkeys(args.models or [rubric.cost_lever_model, rubric.model]))
     if unpriced := [m for m in models if m not in rubric.pricing]:
         raise CalibrationError(f'no price for {", ".join(unpriced)} under "pricing:" in {args.rubric}')
@@ -342,7 +345,7 @@ def main(argv: list[str] | None = None, *, client: Any = None) -> int:
     p.add_argument("--yes", action="store_true", help="go ahead and spend the estimated amount")
     try:
         return run(p.parse_args(argv), client)
-    except (CalibrationError, OSError) as exc:
+    except (CalibrationError, ConfigError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

@@ -292,6 +292,28 @@ def test_bad_csv_says_what_to_fix(tmp_path: Path, picture: Path, text: str, mess
     assert message in str(exc.value)
 
 
+@pytest.mark.parametrize("suffix", [".png", ".jpg"])
+def test_half_copied_image_is_named(tmp_path: Path, suffix: str) -> None:
+    whole = tmp_path / f"whole{suffix}"
+    Image.effect_noise((64, 64), 50).save(whole)
+    (tmp_path / f"half{suffix}").write_bytes(whole.read_bytes()[: whole.stat().st_size // 2])
+    labels = tmp_path / "labels.csv"
+    labels.write_text(f"path,subject_present,anatomy_correct\nhalf{suffix},pass,pass\n")
+    with pytest.raises(CalibrationError, match=f'row 2: cannot open the image "half{suffix}".*truncated'):
+        load_labels(labels, CHECKS)
+
+
+@pytest.mark.parametrize(("text", "message"), [("checks: [", "rubric.yaml"), ("checks: []", "required")])
+def test_broken_rubric_gives_an_error_not_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str, message: str
+) -> None:
+    s = Setup(tmp_path)
+    s.rubric.write_text(text)
+
+    assert s.run(FakeClient(s.truth)) == 2
+    assert message in capsys.readouterr().err
+
+
 def test_excel_file_is_not_a_csv(tmp_path: Path) -> None:
     labels = tmp_path / "labels.csv"
     labels.write_bytes(b"PK\x03\x04\xff\xfe\x00")
