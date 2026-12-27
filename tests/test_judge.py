@@ -813,9 +813,7 @@ async def test_the_top_model_decides_only_the_checks_in_doubt(
     asset: Asset, clean_image: Path, tmp_path: Path, cheap_fails: int
 ) -> None:
     cheap = [with_failure("anatomy_correct")] * cheap_fails + [all_pass()] * (3 - cheap_fails)
-    # It answers a settled check too, which it wasn't asked: that doesn't count.
-    answer = _anatomy(True)
-    answer.checks.append(CheckResult(name="subject_present", evidence="there is no subject", passed=False))
+    answer = with_failure("subject_present")  # a check the cheap model settled: this doesn't count
     judge, messages = _two_tier_judge(_rubric_file(tmp_path), cheap, [answer] * 3)
     verdict = await judge.judge(asset, [clean_image])
 
@@ -823,19 +821,19 @@ async def test_the_top_model_decides_only_the_checks_in_doubt(
     assert [c.name for c in verdict.checks] == ["subject_present", "anatomy_correct"]
     assert messages.models == [CHEAP] * 3 + [TOP] * 3
     first, second = messages.requests[0], messages.requests[-1]
-    assert second["messages"][0]["content"][-1]["text"].endswith("leave out all others: anatomy_correct.")
-    assert second["system"] == first["system"]  # or every set of checks needs its own cache entry
+    assert {**second, "model": CHEAP} == first  # calibration measured this question, so no other is asked
     assert judge.cost.calls == 6
     assert judge.cost.total_usd == pytest.approx(3 * (1000 * 7 + 200 * 35 + 800 * 0.7) / 1e6)
 
 
 async def test_the_top_model_can_confirm_the_failure(asset: Asset, clean_image: Path, tmp_path: Path) -> None:
-    failed = _anatomy(False, fix=FixProposal(action="reseed"))
+    failed = with_failure("anatomy_correct")
+    failed.fix = FixProposal(action="reseed")
     judge, _ = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [failed] * 3)
     verdict = await judge.judge(asset, [clean_image])
     assert (verdict.failed_checks, verdict.fix.action) == (["anatomy_correct"], "reseed")
 
-    judge, _ = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [failed, failed, _anatomy(True)])
+    judge, _ = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [failed, failed, all_pass()])
     assert "_low_confidence" in (await judge.judge(asset, [clean_image])).failed_checks
 
 
@@ -853,12 +851,11 @@ async def test_no_answer_from_the_cheap_model_means_the_top_model_judges(
     judge, messages = _two_tier_judge(_rubric_file(tmp_path), [refused, refused, all_pass()], [all_pass()] * 3)
     assert (await judge.judge(asset, [clean_image])).passed
     assert messages.models == [CHEAP] * 3 + [TOP] * 3
-    assert "second look" not in json.dumps(messages.requests[-1]["messages"])
 
 
 async def test_both_tiers_share_one_time_limit(asset: Asset, clean_image: Path, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("comfy_controller.adapters.claude_judge._MAX_CALL_S", 0.5)
-    judge, messages = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [_anatomy(True)] * 3)
+    judge, messages = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [all_pass()] * 3)
     answer = messages.create
 
     async def slow(**kwargs: Any) -> _FakeResponse:
@@ -895,7 +892,6 @@ async def test_a_spot_check_that_agrees_passes_the_image(clean_image: Path, tmp_
     judge, messages = _two_tier_judge(_rubric_file(tmp_path), [all_pass()] * 3, [all_pass()] * 3)
     assert (await judge.judge(_spot_checked_asset(), [clean_image])).passed
     assert messages.models == [CHEAP] * 3 + [TOP] * 3
-    assert "second look" not in json.dumps(messages.requests[-1]["messages"])  # it is asked every check
     assert "judge.spot_check_agreed" in [log["event"] for log in logs]
 
 

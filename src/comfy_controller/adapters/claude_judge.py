@@ -464,17 +464,12 @@ class ClaudeJudge:
         blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral", "ttl": self._config.cache_ttl}}
         return blocks
 
-    def _user_content(
-        self, asset: Asset, image_blocks: list[dict[str, Any]], only: frozenset[str] = frozenset()
-    ) -> list[dict[str, Any]]:
+    def _user_content(self, asset: Asset, image_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         prompt = (
             f"{_brief_block(asset)}\n\n"
             "Evaluate the attached image(s) against every rubric check above. "
             "Respond with the structured schema only."
         )
-        if only:  # here, not in the system prompt, so that one stays cached
-            names = ", ".join(c.name for c in self._asked if c.name in only)
-            prompt += f"\n\nThis is a second look: answer only these checks and leave out all others: {names}."
         return [*image_blocks, {"type": "text", "text": prompt}]
 
     # -------------------------------------------------------------------- public
@@ -552,14 +547,15 @@ class ClaudeJudge:
         *,
         only: frozenset[str] = frozenset(),
     ) -> list[QCVerdict]:
-        """A majority or more of `model`'s votes, on the checks in `only` (empty = every check
-        Claude decides). `known` results are added to each vote."""
-        asked = only or frozenset(c.name for c in self._asked)
-        content = self._user_content(asset, images, only)
+        """A majority or more of `model`'s votes. It is always asked every check, because that is
+        what calibration measured, but only its answers on `only` are kept (empty = all).
+        `known` results are added to each vote."""
+        kept = only or frozenset(c.name for c in self._asked)
+        content = self._user_content(asset, images)
         n = max(1, self._config.self_consistency_n)
 
         results = await asyncio.gather(
-            *[self._call_once(model, content, asked, deadline) for _ in range(n)], return_exceptions=True
+            *[self._call_once(model, content, deadline) for _ in range(n)], return_exceptions=True
         )
         samples = [r for r in results if isinstance(r, QCVerdict)]
         errors = [r for r in results if isinstance(r, BaseException)]
@@ -572,7 +568,7 @@ class ClaudeJudge:
             raise JudgeUnavailable(f"judge gave an unreadable reply: {errors[0]!r}") from errors[0]
         if errors:
             log.warning("judge.votes_lost", asset_id=asset.id, lost=len(errors), of=n, first_error=repr(errors[0]))
-        return [s.model_copy(update={"checks": [c for c in s.checks if c.name in asked] + known}) for s in samples]
+        return [s.model_copy(update={"checks": [c for c in s.checks if c.name in kept] + known}) for s in samples]
 
     # ------------------------------------------------------------------- one call
 
@@ -589,9 +585,7 @@ class ClaudeJudge:
             "messages": [{"role": "user", "content": content}],
         }
 
-    async def _call_once(
-        self, model: str, content: list[dict[str, Any]], asked: frozenset[str], deadline: float
-    ) -> QCVerdict:
+    async def _call_once(self, model: str, content: list[dict[str, Any]], deadline: float) -> QCVerdict:
         try:
             # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
             async with asyncio.timeout_at(deadline):
@@ -614,15 +608,15 @@ class ClaudeJudge:
         except ValidationError as exc:
             raise JudgeUnavailable("judge response failed structured-output validation") from exc
 
-        self._validate_content(verdict, asked)
+        self._validate_content(verdict)
         return verdict
 
-    def _validate_content(self, verdict: QCVerdict, asked: frozenset[str]) -> None:
+    def _validate_content(self, verdict: QCVerdict) -> None:
         """Schema-valid is not the same as trustworthy. Catch a garbage
         response the schema itself can't rule out: missing required checks,
         or evidence that's empty/templated (defeats the whole G-Eval point)."""
         present = {c.name for c in verdict.checks}
-        missing = (self._asked_required & asked) - present
+        missing = self._asked_required - present
         if missing:
             raise JudgeUnavailable(f"judge response missing required checks: {sorted(missing)}")
 

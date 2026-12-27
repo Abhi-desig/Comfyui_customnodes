@@ -77,9 +77,7 @@ rubric says (3). What counts is what a real run would do with those answers:
   never objects, or when it does and the rubric's `model` overrules it.
 
 A real run is a little stricter: when the deciding model's votes are split,
-the image goes to a person instead of passing. It also differs in one small
-way: the rubric's `model` is then asked only about the checks in doubt, while
-here it answered all of them at once.
+the image goes to a person instead of passing.
 
 Every answer is saved straight away in `labels.votes.jsonl`, next to your
 CSV. If the run stops, use the same command again and it only pays for what
@@ -141,9 +139,10 @@ start. For each image:
 
 1. The cheaper model answers every check, three times as usual.
 2. If all its answers on the required checks are "pass", the image passes.
-3. If any answer is "fail", the rubric's `model` answers those checks again,
-   also three times, and its answer decides. So the cheaper model can't reject
-   an image by itself.
+3. If any answer is "fail", the rubric's `model` is asked the same questions,
+   also three times. Its answer decides the checks the cheaper model failed;
+   the others keep their pass. So the cheaper model can't reject an image by
+   itself.
 4. If the cheaper model gives no usable answer, the rubric's `model` judges the
    whole image, as it does without calibration.
 
