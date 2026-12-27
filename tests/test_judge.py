@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import sys
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,8 @@ from typing import Any
 import httpx2
 import numpy as np
 import pytest
+import structlog.testing
+import yaml
 from anthropic import (
     AnthropicError,
     APIStatusError,
@@ -35,6 +38,7 @@ from anthropic import (
 )
 from PIL import Image, ImageDraw
 
+from comfy_controller import calibration
 from comfy_controller.adapters.claude_judge import (
     ClaudeJudge,
     CostTracker,
@@ -706,3 +710,184 @@ def test_cost_tracker_accumulates_across_calls() -> None:
     tracker.record("claude-opus-5", usage)
     assert tracker.total_usd == pytest.approx(60.0)
     assert tracker.calls == 2
+
+
+# ------------------------------------------------------------------- two tiers
+
+TOP, CHEAP = "claude-opus-5", "claude-sonnet-5"
+
+
+def _rubric_file(folder: Path, **result: Any) -> Path:
+    """A rubric asking CHECKS three times, with a calibration file that approves CHEAP.
+    `result` overrides what that file says."""
+    path = folder / "rubric.yaml"
+    path.write_text(yaml.safe_dump({
+        "model": TOP,
+        "cost_lever_model": CHEAP,
+        "checks": [{"name": c.name, "question": c.question, "required": c.required} for c in CHECKS],
+        "fix": {"slot_allowlist": ["background"]},
+        "prefilter": {"max_palette_distance": 0},
+        "pricing": {
+            TOP: {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+            CHEAP: {"input_per_mtok": 2.0, "output_per_mtok": 10.0},
+            "claude-dear": {"input_per_mtok": 50.0, "output_per_mtok": 250.0},
+        },
+    }))
+    approved = {"model": CHEAP, "votes": 3, "rubric_hash": calibration.rubric_hash(RubricConfig.from_yaml(path))}
+    (folder / "judge_calibration.yaml").write_text(yaml.safe_dump({**approved, **result}))
+    return path
+
+
+class _TieredMessages(_FakeMessages):
+    """Plays back a separate queue for each model."""
+
+    def __init__(self, replies: dict[str, list[Any]]) -> None:
+        super().__init__([])
+        self.replies = {model: deque(items) for model, items in replies.items()}
+
+    async def create(self, **kwargs: Any) -> _FakeResponse:
+        self.queue = self.replies.get(kwargs["model"], deque())
+        return await super().create(**kwargs)
+
+    @property
+    def models(self) -> list[str]:
+        return [r["model"] for r in self.requests]
+
+
+def _two_tier_judge(rubric: Path, cheap: list[Any], top: list[Any]) -> tuple[ClaudeJudge, _TieredMessages]:
+    messages = _TieredMessages({CHEAP: cheap, TOP: top})
+    return ClaudeJudge(SimpleNamespace(messages=messages), RubricConfig.from_yaml(rubric)), messages
+
+
+async def test_an_image_the_cheap_model_passes_never_reaches_the_top_model(
+    asset: Asset, clean_image: Path, tmp_path: Path
+) -> None:
+    # A failed optional check is no reason to ask again: it never blocks an image.
+    judge, messages = _two_tier_judge(_rubric_file(tmp_path), [all_pass(), all_pass(), with_failure("aesthetic_appeal")], [])
+    assert (await judge.judge(asset, [clean_image])).passed
+    assert messages.models == [CHEAP] * 3
+    assert judge.cost.total_usd == pytest.approx(3 * (1000 * 2 + 200 * 10 + 800 * 0.2) / 1e6)
+
+
+@pytest.mark.parametrize("cheap_fails", [1, 2, 3])
+async def test_the_top_model_decides_only_the_checks_in_doubt(
+    asset: Asset, clean_image: Path, tmp_path: Path, cheap_fails: int
+) -> None:
+    cheap = [with_failure("anatomy_correct")] * cheap_fails + [all_pass()] * (3 - cheap_fails)
+    # It answers a settled check too, which it wasn't asked: that doesn't count.
+    answer = _anatomy(True)
+    answer.checks.append(CheckResult(name="subject_present", evidence="there is no subject", passed=False))
+    judge, messages = _two_tier_judge(_rubric_file(tmp_path), cheap, [answer] * 3)
+    verdict = await judge.judge(asset, [clean_image])
+
+    assert verdict.passed
+    assert [c.name for c in verdict.checks] == ["subject_present", "anatomy_correct"]
+    assert messages.models == [CHEAP] * 3 + [TOP] * 3
+    first, second = messages.requests[0], messages.requests[-1]
+    assert second["messages"][0]["content"][-1]["text"].endswith("leave out all others: anatomy_correct.")
+    assert second["system"] == first["system"]  # or every set of checks needs its own cache entry
+    assert judge.cost.calls == 6
+    assert judge.cost.total_usd == pytest.approx(3 * (1000 * 7 + 200 * 35 + 800 * 0.7) / 1e6)
+
+
+async def test_the_top_model_can_confirm_the_failure(asset: Asset, clean_image: Path, tmp_path: Path) -> None:
+    failed = _anatomy(False, fix=FixProposal(action="reseed"))
+    judge, _ = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [failed] * 3)
+    verdict = await judge.judge(asset, [clean_image])
+    assert (verdict.failed_checks, verdict.fix.action) == (["anatomy_correct"], "reseed")
+
+    judge, _ = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [failed, failed, _anatomy(True)])
+    assert "_low_confidence" in (await judge.judge(asset, [clean_image])).failed_checks
+
+
+async def test_a_check_the_top_model_skips_is_not_a_pass(asset: Asset, clean_image: Path, tmp_path: Path) -> None:
+    for skipped in (QCVerdict(checks=[]), QCVerdict(checks=[c for c in all_pass().checks if c.name == "subject_present"])):
+        judge, _ = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [skipped] * 3)
+        with pytest.raises(JudgeUnavailable, match="missing required checks"):
+            await judge.judge(asset, [clean_image])
+
+
+async def test_no_answer_from_the_cheap_model_means_the_top_model_judges(
+    asset: Asset, clean_image: Path, tmp_path: Path
+) -> None:
+    refused = _FakeResponse("", stop_reason="refusal")
+    judge, messages = _two_tier_judge(_rubric_file(tmp_path), [refused, refused, all_pass()], [all_pass()] * 3)
+    assert (await judge.judge(asset, [clean_image])).passed
+    assert messages.models == [CHEAP] * 3 + [TOP] * 3
+    assert "second look" not in json.dumps(messages.requests[-1]["messages"])
+
+
+async def test_both_tiers_share_one_time_limit(asset: Asset, clean_image: Path, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("comfy_controller.adapters.claude_judge._MAX_CALL_S", 0.5)
+    judge, messages = _two_tier_judge(_rubric_file(tmp_path), [with_failure("anatomy_correct")] * 3, [_anatomy(True)] * 3)
+    answer = messages.create
+
+    async def slow(**kwargs: Any) -> _FakeResponse:
+        await asyncio.sleep(0.3)
+        return await answer(**kwargs)
+
+    messages.create = slow
+    with pytest.raises(JudgeUnavailable, match="no answer within"):
+        await judge.judge(asset, [clean_image])
+
+
+@pytest.mark.parametrize(
+    ("result", "problem"),
+    [
+        ({"rubric_hash": "0123456789abcdef"}, "the rubric has changed"),
+        ({"votes": 1}, "measured 1 votes"),
+        ({"model": "claude-new"}, "no price"),
+        ({"model": "claude-dear"}, "isn't cheaper"),
+        ("model: [", "can't be read"),
+        ("", "can't be read"),
+        ("model: claude-sonnet-5", "can't be read"),
+        ({"model": TOP}, None),
+        (None, None),  # no file
+    ],
+)
+async def test_without_a_usable_calibration_the_top_model_judges_alone(
+    asset: Asset, clean_image: Path, tmp_path: Path, result: Any, problem: str | None
+) -> None:
+    rubric = _rubric_file(tmp_path, **(result if isinstance(result, dict) else {}))
+    if isinstance(result, str):
+        (tmp_path / "judge_calibration.yaml").write_text(result)
+    elif result is None:
+        (tmp_path / "judge_calibration.yaml").unlink()
+
+    with structlog.testing.capture_logs() as logs:
+        judge, messages = _two_tier_judge(rubric, [], [all_pass()] * 3)
+    assert [log["problem"] for log in logs if problem is None or problem not in log["problem"]] == []
+    assert len(logs) == (problem is not None)
+
+    assert (await judge.judge(asset, [clean_image])).passed
+    assert messages.models == [TOP] * 3
+
+
+async def test_calibration_gets_raw_votes_even_when_two_tiers_are_on(clean_image: Path, tmp_path: Path) -> None:
+    config = RubricConfig.from_yaml(_rubric_file(tmp_path))
+    assert config.first_tier_model == CHEAP
+    messages = _TieredMessages({CHEAP: [with_failure("anatomy_correct")], TOP: [all_pass()]})
+    image = calibration.LabelledImage(clean_image, "", {}, "k", 100)
+    votes: calibration.Votes = defaultdict(list)
+    await calibration.collect_votes(
+        [(image, CHEAP, 1), (image, TOP, 1)], config, SimpleNamespace(messages=messages), votes, tmp_path / "v.jsonl"
+    )
+    assert sorted(messages.models) == sorted([CHEAP, TOP])
+    assert sorted(v[0]["anatomy_correct"] for v in votes.values()) == [False, True]
+
+
+async def test_without_calibration_the_requests_are_the_ones_from_before_two_tiers(asset: Asset, clean_image: Path) -> None:
+    """Pinned to what the single-tier judge sent before code-decided checks and two tiers existed.
+    If you changed the prompt on purpose: calibrate again, because the rubric hash doesn't cover it,
+    then update the pin."""
+    judge, client = make_judge([all_pass()] * 3, make_config(self_consistency_n=3))
+    await judge.judge(asset, [clean_image])
+    assert _pin(client.messages.requests) == "6830fb918ceae428"
+
+
+def _pin(requests: list[dict[str, Any]]) -> str:
+    requests = json.loads(json.dumps(requests))  # own copies: the votes share one image block
+    for r in requests:  # these two depend on the installed Pillow, and pydantic and anthropic
+        assert r["messages"][0]["content"][0].pop("source")["type"] == "base64"
+        assert r["output_config"].pop("format")["type"] == "json_schema"
+    return hashlib.sha256(json.dumps(requests, sort_keys=True).encode()).hexdigest()[:16]

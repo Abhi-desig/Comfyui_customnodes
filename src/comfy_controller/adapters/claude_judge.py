@@ -19,6 +19,9 @@ rationale, this is the short version):
   7. JudgePort contract: raise JudgeUnavailable rather than fail open, on
      every trigger listed in `_call_once()`.
   8. Cost accounting via `CostTracker`.
+  9. Two tiers, only once calibration has proved a cheaper model good enough
+     (`_calibrated_model()`): that model votes first, and `model` answers again
+     every required check that got even one "fail".
 
 QCVerdict.passed (in models.py) is an unconditional AND over every entry, and
 False when there are none. So only `required: true` rubric checks are allowed
@@ -61,8 +64,8 @@ _TEMPLATED_PHRASES = {"n/a", "none", "na", "looks good", "no issues", "ok", "fin
 
 _MAX_BRIEF_CHARS = 2000
 
-# One vote, retries included. The SDK obeys any `retry-after`, however long, and
-# a worker waiting past the dead-man's heartbeat limit gets the box torn down.
+# One image, both tiers and retries included. The SDK obeys any `retry-after`, however long,
+# and a worker waiting past the dead-man's heartbeat limit (20 min) gets the box torn down.
 _MAX_CALL_S = 600.0
 
 _FIX_ACTIONS_WITH_DELTA = {"adjust_steps", "adjust_strength"}
@@ -98,6 +101,10 @@ class RubricConfig:
     pricing: dict[str, dict[str, float]] = field(default_factory=dict)
     cache_read_multiplier: float = 0.1
     cache_write_multiplier: float = 2.0  # 1-hour writes; 5-minute ones cost 1.25
+    # The cheaper model that votes first; None = one tier. Set by `from_yaml` only.
+    # init=False also means dataclasses.replace() resets it to None, which is how
+    # calibration.py keeps getting each model's own votes.
+    first_tier_model: str | None = field(default=None, init=False)
 
     @property
     def required_check_names(self) -> frozenset[str]:
@@ -110,7 +117,9 @@ class RubricConfig:
             raw = yaml.safe_load(path.read_text()) or {}
         except OSError as exc:
             raise ConfigError(f"could not read rubric file {path}: {exc}") from exc
-        return cls.from_dict(raw, base_dir=path.parent)
+        rubric = cls.from_dict(raw, base_dir=path.parent)
+        object.__setattr__(rubric, "first_tier_model", _calibrated_model(path.parent / "judge_calibration.yaml", rubric))
+        return rubric
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], *, base_dir: Path) -> RubricConfig:
@@ -148,8 +157,7 @@ class RubricConfig:
         model = raw.get("model", "claude-opus-5")
         cost_lever_model = raw.get("cost_lever_model", model)
         for name in (model, cost_lever_model):
-            rates = pricing_raw.get(name) or {}
-            if not (rates.get("input_per_mtok") and rates.get("output_per_mtok")):
+            if not _has_price(pricing_raw, name):
                 raise ConfigError(
                     f"rubric has no price for model {name!r}, so the judge spend limit could never trip -- "
                     "add input_per_mtok and output_per_mtok for it under `pricing:`"
@@ -180,6 +188,41 @@ class RubricConfig:
             cache_read_multiplier=cache_read_multiplier,
             cache_write_multiplier=cache_write_multiplier,
         )
+
+
+def _has_price(pricing: dict[str, Any], model: str) -> bool:
+    rates = pricing.get(model) or {}
+    return bool(rates.get("input_per_mtok") and rates.get("output_per_mtok"))
+
+
+def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
+    """The cheaper model that calibration proved good enough for this rubric, or None."""
+    if not path.exists():
+        return None
+    from ..calibration import rubric_hash  # not at the top: calibration imports this module
+
+    try:
+        result = yaml.safe_load(path.read_text())
+        model, votes, version = str(result["model"]), result["votes"], result["rubric_hash"]
+        current = rubric_hash(rubric)
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+        problem = f"it can't be read: {exc!r}"
+    else:
+        if model == rubric.model:
+            return None
+        if version != current:
+            problem = "the rubric has changed since"
+        elif votes != rubric.self_consistency_n:
+            problem = f"it measured {votes} votes per image, the rubric asks for {rubric.self_consistency_n}"
+        elif not _has_price(rubric.pricing, model):
+            problem = f"{model!r} has no price in the rubric"
+        elif rubric.pricing[model]["output_per_mtok"] >= rubric.pricing[rubric.model]["output_per_mtok"]:
+            problem = f"it chose {model}, which isn't cheaper than the rubric's {rubric.model}"
+        else:
+            log.info("judge.two_tiers", first=model, then=rubric.model)
+            return model
+    log.warning("judge.calibration_ignored", file=str(path), problem=problem, detail=f"{rubric.model} judges everything")
+    return None
 
 
 # ---------------------------------------------------------------- cost tracking
@@ -310,6 +353,7 @@ class ClaudeJudge:
             cache_write_multiplier=config.cache_write_multiplier,
         )
         self._asked = tuple(c for c in config.checks if c.decided_by == "judge")
+        self._asked_required = frozenset(c.name for c in self._asked if c.required)
         # Built once, from static config only — see the module docstring on
         # why nothing per-asset (ids, timestamps, uuids) may ever enter this.
         self._system_blocks = self._build_system_blocks()
@@ -358,12 +402,17 @@ class ClaudeJudge:
         blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral", "ttl": self._config.cache_ttl}}
         return blocks
 
-    def _user_content(self, asset: Asset, image_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _user_content(
+        self, asset: Asset, image_blocks: list[dict[str, Any]], only: frozenset[str] = frozenset()
+    ) -> list[dict[str, Any]]:
         prompt = (
             f"{_brief_block(asset)}\n\n"
             "Evaluate the attached image(s) against every rubric check above. "
             "Respond with the structured schema only."
         )
+        if only:  # here, not in the system prompt, so that one stays cached
+            names = ", ".join(c.name for c in self._asked if c.name in only)
+            prompt += f"\n\nThis is a second look: answer only these checks and leave out all others: {names}."
         return [*image_blocks, {"type": "text", "text": prompt}]
 
     # -------------------------------------------------------------------- public
@@ -388,10 +437,47 @@ class ClaudeJudge:
             for c in self._config.checks
             if c.decided_by == "code"
         ]
-        content = self._user_content(asset, [_encode_image_block(p, self._config.max_image_edge_px) for p in image_paths])
+        images = [_encode_image_block(p, self._config.max_image_edge_px) for p in image_paths]
+        deadline = asyncio.get_running_loop().time() + _MAX_CALL_S
+        first_tier, top = self._config.first_tier_model, self._config.model
+
+        if first_tier:
+            try:
+                samples = await self._votes(asset, images, first_tier, measured, deadline)
+            except JudgeUnavailable as exc:
+                log.warning("judge.first_tier_unavailable", asset_id=asset.id, model=first_tier, error=str(exc))
+            else:
+                # One "fail" is enough, so this can't be empty when Claude's answers are about to fail the image.
+                doubted = frozenset(
+                    c.name for s in samples for c in s.checks if not c.passed and c.name in self._asked_required
+                )
+                if not doubted:
+                    return self._combine(samples)
+                # `_combine` refuses a verdict with a required check nobody answered, so carry over the settled ones.
+                settled = [c for s in samples for c in s.checks if c.name not in doubted]
+                return self._combine(await self._votes(asset, images, top, settled, deadline, only=doubted))
+
+        return self._combine(await self._votes(asset, images, top, measured, deadline))
+
+    async def _votes(
+        self,
+        asset: Asset,
+        images: list[dict[str, Any]],
+        model: str,
+        known: list[CheckResult],
+        deadline: float,
+        *,
+        only: frozenset[str] = frozenset(),
+    ) -> list[QCVerdict]:
+        """A majority or more of `model`'s votes, on the checks in `only` (empty = every check
+        Claude decides). `known` results are added to each vote."""
+        asked = only or frozenset(c.name for c in self._asked)
+        content = self._user_content(asset, images, only)
         n = max(1, self._config.self_consistency_n)
 
-        results = await asyncio.gather(*[self._call_once(content) for _ in range(n)], return_exceptions=True)
+        results = await asyncio.gather(
+            *[self._call_once(model, content, asked, deadline) for _ in range(n)], return_exceptions=True
+        )
         samples = [r for r in results if isinstance(r, QCVerdict)]
         errors = [r for r in results if isinstance(r, BaseException)]
         for exc in errors:
@@ -403,19 +489,18 @@ class ClaudeJudge:
             raise JudgeUnavailable(f"judge gave an unreadable reply: {errors[0]!r}") from errors[0]
         if errors:
             log.warning("judge.votes_lost", asset_id=asset.id, lost=len(errors), of=n, first_error=repr(errors[0]))
-        asked = {c.name for c in self._asked}
-        return self._combine(
-            [s.model_copy(update={"checks": [c for c in s.checks if c.name in asked] + measured}) for s in samples]
-        )
+        return [s.model_copy(update={"checks": [c for c in s.checks if c.name in asked] + known}) for s in samples]
 
     # ------------------------------------------------------------------- one call
 
-    async def _call_once(self, content: list[dict[str, Any]]) -> QCVerdict:
+    async def _call_once(
+        self, model: str, content: list[dict[str, Any]], asked: frozenset[str], deadline: float
+    ) -> QCVerdict:
         try:
             # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
-            async with asyncio.timeout(_MAX_CALL_S):
+            async with asyncio.timeout_at(deadline):
                 response = await self._client.messages.create(
-                    model=self._config.model,
+                    model=model,
                     max_tokens=self._config.max_tokens,
                     system=self._system_blocks,
                     thinking={"type": "adaptive"},
@@ -434,7 +519,7 @@ class ClaudeJudge:
         except anthropic.AnthropicError as exc:
             raise JudgeUnavailable(f"judge client error: {type(exc).__name__}: {exc}") from exc
 
-        self.cost.record(self._config.model, response.usage)  # first: an unusable reply is billed too
+        self.cost.record(model, response.usage)  # first: an unusable reply is billed too
 
         if response.stop_reason != "end_turn":  # refusal, max_tokens, schema_enforcement_failed, ...
             raise JudgeUnavailable(f"judge gave no complete answer (stop_reason={response.stop_reason})")
@@ -443,15 +528,15 @@ class ClaudeJudge:
         except ValidationError as exc:
             raise JudgeUnavailable("judge response failed structured-output validation") from exc
 
-        self._validate_content(verdict)
+        self._validate_content(verdict, asked)
         return verdict
 
-    def _validate_content(self, verdict: QCVerdict) -> None:
+    def _validate_content(self, verdict: QCVerdict, asked: frozenset[str]) -> None:
         """Schema-valid is not the same as trustworthy. Catch a garbage
         response the schema itself can't rule out: missing required checks,
         or evidence that's empty/templated (defeats the whole G-Eval point)."""
         present = {c.name for c in verdict.checks}
-        missing = {c.name for c in self._asked if c.required} - present
+        missing = (self._asked_required & asked) - present
         if missing:
             raise JudgeUnavailable(f"judge response missing required checks: {sorted(missing)}")
 
