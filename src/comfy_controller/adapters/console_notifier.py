@@ -9,7 +9,7 @@ from __future__ import annotations
 import structlog
 
 from ..models import AssetRecord, AssetState
-from ..reporting import AlertCoalescer, approval_reason, build_morning_report, error_reason, skip_reason
+from ..reporting import AlertCoalescer, approval_reason, build_morning_report, completed_line, error_reason, skip_reason
 
 log = structlog.get_logger(__name__)
 
@@ -72,7 +72,7 @@ class ConsoleNotifier:
 def _render_morning_report_text(report) -> str:  # noqa: ANN001 - MorningReport, kept untyped to avoid import cycle noise
     lines = ["=== Morning report ==="]
     folder = f" (-> {report.output_folder})" if report.output_folder else ""
-    lines.append(f"Completed: {report.completed_count}{folder}")
+    lines.append(f"Completed: {completed_line(report)}{folder}")
 
     def _section(title: str, records, reason_fn) -> None:
         if not records:

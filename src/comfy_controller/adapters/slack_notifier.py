@@ -32,6 +32,7 @@ from ..reporting import (
     MorningReport,
     approval_reason,
     build_morning_report,
+    completed_line,
     error_reason,
     flagged_frame_paths,
     skip_reason,
@@ -132,9 +133,7 @@ class SlackNotifier:
         try:
             report = build_morning_report(summary, records, output_folder=self._output_folder)
             blocks = _render_morning_report_blocks(report)
-            await self._send_blocks(
-                blocks, fallback_text=f"Morning report: {report.completed_count} completed"
-            )
+            await self._send_blocks(blocks, fallback_text=f"Morning report: completed {completed_line(report)}")
             await self._maybe_attach_contact_sheet(report)
         except Exception:
             log.exception("slack_morning_report_failed")
@@ -220,7 +219,7 @@ def _render_morning_report_blocks(report: MorningReport) -> list[Block]:
     blocks: list[Block] = [HeaderBlock(text="Morning report")]
 
     folder_line = f" -> `{mrkdwn_escape(report.output_folder)}`" if report.output_folder else ""
-    blocks.append(SectionBlock(text=MarkdownTextObject(text=f"*Completed:* {report.completed_count}{folder_line}")))
+    blocks.append(SectionBlock(text=MarkdownTextObject(text=f"*Completed:* {completed_line(report)}{folder_line}")))
 
     if report.awaiting_approval:
         lines = "\n".join(

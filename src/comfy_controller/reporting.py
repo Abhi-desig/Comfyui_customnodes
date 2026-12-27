@@ -9,6 +9,7 @@ module computes (as Slack blocks, plain text, ...) -- never to recompute it.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,13 +89,10 @@ def build_morning_report(
         group = _STATE_TO_GROUP.get(r.state)
         if group is not None:
             getattr(report, group).append(r)
-        elif r.state is not AssetState.SAVED and not r.state.is_terminal:
-            report.still_in_progress += 1
 
-    if summary:
-        report.completed_count = summary.get(AssetState.SAVED, 0)
-    else:
-        report.completed_count = sum(1 for r in records if r.state == AssetState.SAVED)
+    counts = summary or Counter(r.state for r in records)
+    report.completed_count = counts.get(AssetState.SAVED, 0)
+    report.still_in_progress = sum(n for state, n in counts.items() if not state.is_terminal)
 
     report.failure_rate = build_failure_rate_table(records)
     report.todo = build_todo(report)
@@ -115,10 +113,9 @@ def build_failure_rate_table(
     rows = [
         FailureRateRow(
             label=label,
-            # max(attempt, 1): a terminal record always represents at least one
-            # attempt, even if the attempt counter wasn't bumped for some reason;
-            # avoids a spurious 0-attempt row skewing the total.
-            attempts=sum(max(rec.attempt, 1) for rec in recs),
+            # A finished record always represents at least one attempt, even if
+            # the counter wasn't bumped; one that never started represents none.
+            attempts=sum(max(rec.attempt, int(rec.state.is_terminal)) for rec in recs),
             successes=sum(1 for rec in recs if rec.state == AssetState.SAVED),
         )
         for label, recs in sorted(groups.items())
@@ -143,6 +140,12 @@ _REGENERATE = "`comfyctl regenerate --config /etc/comfy-controller/controller.ya
 def build_todo(report: MorningReport) -> list[str]:
     """Short actionable to-do list a human reviewer skims first."""
     todo: list[str] = []
+    if report.still_in_progress:
+        todo.append(
+            f"{report.still_in_progress} asset(s) are not finished. Unless the run is still going, it stopped early: "
+            "look for the alert that says why. To make the rest, start the controller again with the same database. "
+            "If the box is gone, its copy is in SYNC_DEST/_state (docs/runbook.md, sections 2 and 3)."
+        )
     if report.awaiting_approval:
         todo.append(
             f"Look at {len(report.awaiting_approval)} asset(s) awaiting approval: {_ACCEPT} keeps the "
@@ -166,6 +169,11 @@ def build_todo(report: MorningReport) -> list[str]:
     if not todo:
         todo.append("Nothing needs attention -- all assets completed cleanly.")
     return todo
+
+
+def completed_line(report: MorningReport) -> str:
+    unfinished = f", {report.still_in_progress} not finished" if report.still_in_progress else ""
+    return f"{report.completed_count}{unfinished}"
 
 
 def skip_reason(record: AssetRecord) -> str:

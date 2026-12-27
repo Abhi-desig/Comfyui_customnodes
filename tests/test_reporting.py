@@ -184,6 +184,26 @@ def test_todo_says_nothing_needed_on_a_clean_run():
     assert report.todo == ["Nothing needs attention -- all assets completed cleanly."]
 
 
+async def test_a_halted_night_says_what_is_not_finished(capsys):
+    """197 of 200 never ran, and the report said "all assets completed cleanly"."""
+    records = [make_record(f"ok-{i}", state=AssetState.SAVED) for i in range(3)]
+    records += [make_record(f"todo-{i}", state=AssetState.PENDING, attempt=0) for i in range(196)]
+    records += [make_record("stopped", state=AssetState.RETRY_WAIT, attempt=1)]
+    summary = {AssetState.SAVED: 3, AssetState.PENDING: 196, AssetState.RETRY_WAIT: 1}
+
+    report = build_morning_report(summary, records)
+    assert build_morning_report(summary, []).still_in_progress == 197  # the counts alone are enough
+    (todo,) = report.todo
+    assert "197 asset(s) are not finished" in todo and "sections 2 and 3" in todo
+    assert report.failure_rate[0].attempts == 4  # what never started did not fail
+
+    client = FakeSlackClient()
+    await SlackNotifier(channel="C1", client=client).morning_report(summary, records)
+    await ConsoleNotifier().morning_report(summary, records)
+    for text in (client.messages[0]["text"], str(client.messages[0]["blocks"][1]), capsys.readouterr().out):
+        assert "197 not finished" in text
+
+
 def test_failure_rate_table_arithmetic():
     records = [
         make_record("a1", workflow="a.json", state=AssetState.SAVED, attempt=1),
