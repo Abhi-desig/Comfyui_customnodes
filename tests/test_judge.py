@@ -910,9 +910,9 @@ async def test_a_spot_check_that_disagrees_goes_to_a_person(
 
 
 async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
-    asset: Asset, clean_image: Path, tmp_path: Path, monkeypatch
+    asset: Asset, clean_image: Path, tmp_path: Path, logs: list[Any], monkeypatch
 ) -> None:
-    monkeypatch.setattr("comfy_controller.adapters.claude_judge._MAX_CALL_S", 0.4)
+    monkeypatch.setattr("comfy_controller.adapters.claude_judge._MAX_CALL_S", 2.0)
     judge, messages = _two_tier_judge(_rubric_file(tmp_path), [], [all_pass()] * 3)
     answer = messages.create
 
@@ -922,6 +922,8 @@ async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
 
     messages.create = hang
     assert (await judge.judge(asset, [clean_image])).passed
+    (error,) = [log["error"] for log in logs if log["event"] == "judge.first_tier_unavailable"]
+    assert error == f"{CHEAP} gave no answer within 1 s"  # its half, not the whole 2 s
 
 
 @pytest.mark.parametrize(

@@ -564,12 +564,13 @@ class ClaudeJudge:
         }
 
     async def _call_once(self, model: str, content: list[dict[str, Any]], deadline: float) -> QCVerdict:
+        limit = deadline - asyncio.get_running_loop().time()
         try:
             # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
             async with asyncio.timeout_at(deadline):
                 response = await self._client.messages.create(**self._request(model, content))
         except TimeoutError as exc:
-            raise JudgeUnavailable(f"judge gave no answer within {_MAX_CALL_S:.0f} s") from exc
+            raise JudgeUnavailable(f"{model} gave no answer within {max(limit, 0):.0f} s") from exc
         except anthropic.APIConnectionError as exc:  # includes timeouts
             raise JudgeUnavailable(f"judge network error: {exc}") from exc
         except anthropic.APIStatusError as exc:
