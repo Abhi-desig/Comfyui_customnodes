@@ -77,11 +77,6 @@ cache_ttl: 1h
 self_consistency:
   n: 3               # majority vote; set to 1 for cheap mode (no vote, no cost x3)
 
-retry:
-  max_attempts: 2              # extra attempts after the first, per failure class
-  retry_after_default_s: 5.0   # used when a 429 response carries no retry-after header
-  overload_backoff_base_s: 4.0 # 529 backs off harder than 429, and grows per attempt
-
 content_validation:
   min_evidence_length: 8       # shorter than this reads as templated, not observed
 

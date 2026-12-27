@@ -78,9 +78,6 @@ class RubricConfig:
     max_tokens: int = 4096
     cache_ttl: str = "1h"
     self_consistency_n: int = 3
-    max_retry_attempts: int = 2
-    retry_after_default_s: float = 5.0
-    overload_backoff_base_s: float = 4.0
     min_evidence_length: int = 8
     checks: tuple[RubricCheck, ...] = ()
     fix_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -139,7 +136,6 @@ class RubricConfig:
                     "add input_per_mtok and output_per_mtok for it under `pricing:`"
                 )
 
-        retry_raw = raw.get("retry", {})
         content_raw = raw.get("content_validation", {})
         sc_raw = raw.get("self_consistency", {})
 
@@ -150,9 +146,6 @@ class RubricConfig:
             max_tokens=int(raw.get("max_tokens", 4096)),
             cache_ttl=cache_ttl,
             self_consistency_n=int(sc_raw.get("n", 3)),
-            max_retry_attempts=int(retry_raw.get("max_attempts", 2)),
-            retry_after_default_s=float(retry_raw.get("retry_after_default_s", 5.0)),
-            overload_backoff_base_s=float(retry_raw.get("overload_backoff_base_s", 4.0)),
             min_evidence_length=int(content_raw.get("min_evidence_length", 8)),
             checks=checks,
             fix_bounds=bounds,
@@ -240,18 +233,10 @@ def _encode_image_block(path: Path) -> dict[str, Any]:
     return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
 
 
-def _retry_after_seconds(exc: anthropic.RateLimitError, *, default: float) -> float:
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None)
-    value = headers.get("retry-after") if headers is not None else None
-    try:
-        return float(value) if value is not None else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _is_overload(exc: anthropic.InternalServerError) -> bool:
-    return getattr(exc, "status_code", None) == 529 or getattr(exc, "type", None) == "overloaded_error"
+def build_client(api_key: str) -> anthropic.AsyncAnthropic:
+    """The one place the API client is built. The SDK owns retries (429, 5xx,
+    529, dropped connections; it honours retry-after), so nothing here loops."""
+    return anthropic.AsyncAnthropic(api_key=api_key, max_retries=5, timeout=120.0)
 
 
 # ----------------------------------------------------------------- the judge
@@ -266,11 +251,9 @@ class ClaudeJudge:
         config: RubricConfig,
         *,
         cost_tracker: CostTracker | None = None,
-        sleep: Any = asyncio.sleep,
     ) -> None:
         """`client` is an `anthropic.AsyncAnthropic`-shaped object (only
-        `.messages.create(...)` is used) — tests inject a fake. `sleep` is
-        injectable so retry-backoff tests don't actually block."""
+        `.messages.create(...)` is used) — see `build_client`; tests inject a fake."""
         self._client = client
         self._config = config
         self.cost = cost_tracker or CostTracker(
@@ -278,7 +261,6 @@ class ClaudeJudge:
             cache_read_multiplier=config.cache_read_multiplier,
             cache_write_multiplier=config.cache_write_multiplier,
         )
-        self._sleep = sleep
         # Built once, from static config only — see the module docstring on
         # why nothing per-asset (ids, timestamps, uuids) may ever enter this.
         self._system_blocks = self._build_system_blocks()
@@ -360,51 +342,25 @@ class ClaudeJudge:
     # ------------------------------------------------------------------- one call
 
     async def _call_once(self, asset: Asset, image_blocks: list[dict[str, Any]]) -> QCVerdict:
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
-                response = await self._client.messages.create(
-                    model=self._config.model,
-                    max_tokens=self._config.max_tokens,
-                    system=self._system_blocks,
-                    thinking={"type": "adaptive"},
-                    output_config={
-                        "effort": self._config.effort,
-                        "format": {"type": "json_schema", "schema": anthropic.transform_schema(QCVerdict)},
-                    },
-                    messages=[{"role": "user", "content": self._user_content(asset, image_blocks)}],
-                )
-            except anthropic.RateLimitError as exc:
-                retry_after = _retry_after_seconds(exc, default=self._config.retry_after_default_s)
-                if attempt > self._config.max_retry_attempts:
-                    raise JudgeUnavailable(
-                        f"judge rate limited (429) after {attempt} attempts; retry-after={retry_after}s"
-                    ) from exc
-                log.warning("judge.rate_limited", asset_id=asset.id, attempt=attempt, retry_after=retry_after)
-                await self._sleep(retry_after)
-                continue
-            except anthropic.InternalServerError as exc:
-                overloaded = _is_overload(exc)
-                if attempt > self._config.max_retry_attempts:
-                    kind = "529 capacity" if overloaded else f"{getattr(exc, 'status_code', '5xx')}"
-                    raise JudgeUnavailable(f"judge server error ({kind}) after {attempt} attempts") from exc
-                # 529 backs off harder than a plain 5xx, and grows with each attempt —
-                # distinct from 429, which instead honours the server's own retry-after.
-                backoff = (
-                    self._config.overload_backoff_base_s * (2 ** (attempt - 1))
-                    if overloaded
-                    else self._config.retry_after_default_s
-                )
-                log.warning("judge.server_error", asset_id=asset.id, attempt=attempt, overloaded=overloaded)
-                await self._sleep(backoff)
-                continue
-            except anthropic.APIConnectionError as exc:
-                raise JudgeUnavailable(f"judge network error: {exc}") from exc
-            except anthropic.APIStatusError as exc:
-                raise JudgeUnavailable(f"judge API error ({exc.status_code}): {exc.message}") from exc
-            break
+        try:
+            # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
+            response = await self._client.messages.create(
+                model=self._config.model,
+                max_tokens=self._config.max_tokens,
+                system=self._system_blocks,
+                thinking={"type": "adaptive"},
+                output_config={
+                    "effort": self._config.effort,
+                    "format": {"type": "json_schema", "schema": anthropic.transform_schema(QCVerdict)},
+                },
+                messages=[{"role": "user", "content": self._user_content(asset, image_blocks)}],
+            )
+        except anthropic.APIConnectionError as exc:  # includes timeouts
+            raise JudgeUnavailable(f"judge network error: {exc}") from exc
+        except anthropic.APIStatusError as exc:
+            raise JudgeUnavailable(f"judge API error ({exc.status_code}): {exc.message}") from exc
+        except anthropic.AnthropicError as exc:
+            raise JudgeUnavailable(f"judge client error: {type(exc).__name__}: {exc}") from exc
 
         self.cost.record(self._config.model, response.usage)  # first: an unusable reply is billed too
 

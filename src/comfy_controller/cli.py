@@ -113,13 +113,10 @@ def _build_judge(cfg: AppConfig):
         # judge_backend=claude without ANTHROPIC_API_KEY, so this branch is
         # the escape hatch for testing the wiring without a real API key.
         return FakeJudge()
-    import anthropic
-
-    from .adapters.claude_judge import ClaudeJudge, RubricConfig
+    from .adapters.claude_judge import ClaudeJudge, RubricConfig, build_client
 
     rubric = RubricConfig.from_yaml(cfg.rubric_path)
-    client = anthropic.AsyncAnthropic(api_key=cfg.anthropic_api_key)
-    return ClaudeJudge(client, rubric)
+    return ClaudeJudge(build_client(cfg.anthropic_api_key), rubric)
 
 
 def build_runner(cfg: AppConfig) -> tuple[BatchRunner, SQLiteStore, ComfyHTTP]:

@@ -10,7 +10,7 @@ resulting *multiset* of pass/fail, not who said what.
 
 from __future__ import annotations
 
-import asyncio
+import json
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,10 +20,24 @@ from typing import Any
 import httpx2
 import numpy as np
 import pytest
-from anthropic import APIConnectionError, InternalServerError, RateLimitError
+from anthropic import (
+    AnthropicError,
+    APIStatusError,
+    APITimeoutError,
+    BadRequestError,
+    DefaultAsyncHttpxClient,
+    InternalServerError,
+    RateLimitError,
+)
 from PIL import Image, ImageDraw
 
-from comfy_controller.adapters.claude_judge import ClaudeJudge, CostTracker, RubricCheck, RubricConfig
+from comfy_controller.adapters.claude_judge import (
+    ClaudeJudge,
+    CostTracker,
+    RubricCheck,
+    RubricConfig,
+    build_client,
+)
 from comfy_controller.adapters.prefilter import PrefilterConfig
 from comfy_controller.config import ConfigError
 from comfy_controller.models import Asset, CheckResult, FixProposal, QCVerdict
@@ -70,7 +84,6 @@ def make_config(**overrides: Any) -> RubricConfig:
     base: dict[str, Any] = dict(
         model="claude-opus-5",
         self_consistency_n=1,
-        max_retry_attempts=1,
         checks=CHECKS,
         fix_bounds={"adjust_steps": (-10.0, 10.0), "adjust_strength": (-0.3, 0.3)},
         slot_allowlist=("background", "lighting"),
@@ -150,28 +163,14 @@ class _FakeClient:
         self.messages = _FakeMessages(items)
 
 
-async def _no_sleep(_seconds: float) -> None:
-    return None
-
-
-def _rate_limit_error(retry_after: str | None = "7") -> RateLimitError:
+def _status_error(cls: type[APIStatusError], status: int) -> APIStatusError:
     req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
-    headers = {"retry-after": retry_after} if retry_after else {}
-    body = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}
-    resp = httpx2.Response(429, request=req, headers=headers, json=body)
-    return RateLimitError("slow down", response=resp, body=body)
-
-
-def _overloaded_error() -> InternalServerError:
-    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
-    body = {"type": "error", "error": {"type": "overloaded_error", "message": "overloaded"}}
-    resp = httpx2.Response(529, request=req, json=body)
-    return InternalServerError("overloaded", response=resp, body=body)
+    return cls("nope", response=httpx2.Response(status, request=req), body=None)
 
 
 def make_judge(items: list[Any], config: RubricConfig | None = None) -> tuple[ClaudeJudge, _FakeClient]:
     client = _FakeClient(items)
-    judge = ClaudeJudge(client, config or make_config(), sleep=_no_sleep)
+    judge = ClaudeJudge(client, config or make_config())
     return judge, client
 
 
@@ -256,7 +255,7 @@ async def test_slot_allowlist_accepts_configured_slot(asset: Asset, clean_image:
 async def test_majority_vote_across_three_samples(asset: Asset, clean_image: Path) -> None:
     # 2 of 3 samples pass `anatomy_correct`; majority should win.
     samples = [all_pass(), all_pass(), with_failure("anatomy_correct")]
-    judge, client = make_judge(samples, make_config(self_consistency_n=3, max_retry_attempts=1))
+    judge, client = make_judge(samples, make_config(self_consistency_n=3))
 
     verdict = await judge.judge(asset, [clean_image])
 
@@ -270,7 +269,7 @@ async def test_majority_vote_across_three_samples(asset: Asset, clean_image: Pat
 
 async def test_low_confidence_on_2_1_split(asset: Asset, clean_image: Path) -> None:
     samples = [all_pass(), all_pass(), with_failure("anatomy_correct")]
-    judge, _ = make_judge(samples, make_config(self_consistency_n=3, max_retry_attempts=1))
+    judge, _ = make_judge(samples, make_config(self_consistency_n=3))
 
     verdict = await judge.judge(asset, [clean_image])
 
@@ -281,32 +280,59 @@ async def test_low_confidence_on_2_1_split(asset: Asset, clean_image: Path) -> N
 
 
 async def test_unanimous_three_samples_no_low_confidence(asset: Asset, clean_image: Path) -> None:
-    judge, _ = make_judge([all_pass(), all_pass(), all_pass()], make_config(self_consistency_n=3, max_retry_attempts=1))
+    judge, _ = make_judge([all_pass(), all_pass(), all_pass()], make_config(self_consistency_n=3))
     verdict = await judge.judge(asset, [clean_image])
 
     assert verdict.passed
     assert "_low_confidence" not in verdict.failed_checks
 
 
-async def test_429_exhausted_raises_judge_unavailable(asset: Asset, clean_image: Path) -> None:
-    # max_retry_attempts=1 -> 2 total attempts, both rate-limited -> raise.
-    judge, client = make_judge(
-        [_rate_limit_error("3"), _rate_limit_error("3")],
-        make_config(max_retry_attempts=1),
-    )
-    with pytest.raises(JudgeUnavailable, match="429"):
+@pytest.mark.parametrize(
+    ("error", "match"),
+    [
+        (_status_error(RateLimitError, 429), "429"),
+        (_status_error(InternalServerError, 529), "529"),
+        (_status_error(BadRequestError, 400), "400"),
+        (APITimeoutError(request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages")), "network"),
+        (AnthropicError("no credentials"), "no credentials"),
+    ],
+)
+async def test_every_sdk_error_is_judge_unavailable_and_not_retried_here(
+    asset: Asset, clean_image: Path, error: Exception, match: str
+) -> None:
+    judge, client = make_judge([error])
+    with pytest.raises(JudgeUnavailable, match=match):
         await judge.judge(asset, [clean_image])
-    assert client.messages.call_count == 2
+    assert client.messages.call_count == 1  # the SDK owns retries
 
 
-async def test_529_backs_off_harder_than_429(asset: Asset, clean_image: Path) -> None:
-    judge, client = make_judge(
-        [_overloaded_error(), _overloaded_error()],
-        make_config(max_retry_attempts=1, overload_backoff_base_s=4.0),
-    )
-    with pytest.raises(JudgeUnavailable, match="529"):
-        await judge.judge(asset, [clean_image])
-    assert client.messages.call_count == 2
+async def test_real_client_retries_and_sends_the_verdict_schema(asset: Asset, clean_image: Path) -> None:
+    """The real SDK over a fake transport: two failures, then an answer."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        if len(bodies) < 3:
+            return httpx2.Response([529, 429][len(bodies) - 1], headers={"retry-after-ms": "1"}, json={})
+        return httpx2.Response(200, json={
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5",
+            "content": [{"type": "text", "text": all_pass().model_dump_json()}],
+            "stop_reason": "end_turn", "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 5},
+        })
+
+    client = build_client("test-key")
+    assert (client.max_retries, client.timeout) == (5, 120.0)
+    http = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+    async with client.with_options(http_client=http) as mocked:
+        judge = ClaudeJudge(mocked, make_config())
+        assert (await judge.judge(asset, [clean_image])).passed
+
+    assert len(bodies) == 3
+    assert judge.cost.calls == 1
+    output_config = bodies[-1]["output_config"]
+    assert output_config["effort"] == "low"
+    check = output_config["format"]["schema"]["$defs"]["CheckResult"]["properties"]
+    assert list(check) == ["name", "evidence", "passed"]  # evidence before verdict
 
 
 @pytest.mark.parametrize(
@@ -366,13 +392,6 @@ async def test_templated_evidence_raises_judge_unavailable(asset: Asset, clean_i
     )
     judge, _ = make_judge([garbage])
     with pytest.raises(JudgeUnavailable, match="templated"):
-        await judge.judge(asset, [clean_image])
-
-
-async def test_network_error_raises_judge_unavailable(asset: Asset, clean_image: Path) -> None:
-    req = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
-    judge, _ = make_judge([APIConnectionError(request=req)])
-    with pytest.raises(JudgeUnavailable, match="network"):
         await judge.judge(asset, [clean_image])
 
 
