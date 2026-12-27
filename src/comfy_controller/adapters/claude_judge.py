@@ -38,6 +38,7 @@ import base64
 import hashlib
 import html
 import io
+import json
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +66,11 @@ _MEDIA_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"
 _TEMPLATED_PHRASES = {"n/a", "none", "na", "looks good", "no issues", "ok", "fine", ""}
 
 _MAX_BRIEF_CHARS = 2000
+_NO_BRIEF = (
+    "This asset has no creative brief. Fail every check that asks about the brief and give "
+    "the missing brief as the evidence; answer the other checks as usual. Set the fix action "
+    "to none: no new image can fix this."
+)
 
 # One image, both tiers and retries included. The SDK obeys any `retry-after`, however long,
 # and a worker waiting past the dead-man's heartbeat limit (20 min) gets the box torn down.
@@ -203,8 +209,6 @@ def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
     """The cheaper model that calibration proved good enough for this rubric, or None."""
     if not path.exists():
         return None
-    from ..calibration import rubric_hash  # not at the top: calibration imports this module
-
     try:
         result = yaml.safe_load(path.read_text())
         model, votes, version = str(result["model"]), result["votes"], result["rubric_hash"]
@@ -320,11 +324,7 @@ def _brief_block(asset: Asset) -> str:
     brief = "".join(c if c.isprintable() or c in "\u200c\u200d" else " " for c in brief).strip()
     if not brief:
         log.warning("judge.no_brief", asset_id=asset.id)
-        return (
-            "This asset has no creative brief. Fail every check that asks about the brief and give "
-            "the missing brief as the evidence; answer the other checks as usual. Set the fix action "
-            "to none: no new image can fix this."
-        )
+        return _NO_BRIEF
     return f"<creative_brief>{html.escape(brief[:_MAX_BRIEF_CHARS], quote=False)}</creative_brief>"
 
 
@@ -520,23 +520,26 @@ class ClaudeJudge:
 
     # ------------------------------------------------------------------- one call
 
+    def _request(self, model: str, content: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "model": model,
+            "max_tokens": self._config.max_tokens,
+            "system": self._system_blocks,
+            "thinking": {"type": "adaptive"},
+            "output_config": {
+                "effort": self._config.effort,
+                "format": {"type": "json_schema", "schema": anthropic.transform_schema(QCVerdict)},
+            },
+            "messages": [{"role": "user", "content": content}],
+        }
+
     async def _call_once(
         self, model: str, content: list[dict[str, Any]], asked: frozenset[str], deadline: float
     ) -> QCVerdict:
         try:
             # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
             async with asyncio.timeout_at(deadline):
-                response = await self._client.messages.create(
-                    model=model,
-                    max_tokens=self._config.max_tokens,
-                    system=self._system_blocks,
-                    thinking={"type": "adaptive"},
-                    output_config={
-                        "effort": self._config.effort,
-                        "format": {"type": "json_schema", "schema": anthropic.transform_schema(QCVerdict)},
-                    },
-                    messages=[{"role": "user", "content": content}],
-                )
+                response = await self._client.messages.create(**self._request(model, content))
         except TimeoutError as exc:
             raise JudgeUnavailable(f"judge gave no answer within {_MAX_CALL_S:.0f} s") from exc
         except anthropic.APIConnectionError as exc:  # includes timeouts
@@ -684,3 +687,15 @@ class ClaudeJudge:
             return FixProposal(action="rewrite_slot", slot=slot, text=text)
 
         return FixProposal(action="none")
+
+
+def rubric_hash(rubric: RubricConfig) -> str:
+    """Changes whenever anything Claude is asked or shown changes, in the rubric or in
+    this file, so old calibration votes and an old approval can be recognised as stale.
+    It hashes a real request, so there is no list of settings to keep up to date.
+
+    The limits of `decided_by: code` checks are left out: they say nothing about a model,
+    and calibration measures those checks afresh in every run."""
+    judge = ClaudeJudge(None, rubric)
+    request = judge._request("", judge._user_content(Asset(id="", workflow="", inputs={"brief": "-"}), []))
+    return hashlib.sha256(json.dumps([request, _NO_BRIEF, rubric.max_image_edge_px]).encode()).hexdigest()[:16]

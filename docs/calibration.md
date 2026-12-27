@@ -72,9 +72,13 @@ sent to a person, so real misses should be no higher than the ones shown here.
 
 Every answer is saved straight away in `labels.votes.jsonl`, next to your
 CSV. If the run stops, use the same command again and it only pays for what
-is missing. Fixing a label and running again is free. Changing a question in
-the rubric is not: the old answers no longer count. If the prompt inside
-`claude_judge.py` changes, delete that file yourself.
+is missing. Fixing a label and running again is free. Changing anything
+the judge is asked or shown is not: the old answers no longer count.
+
+A check marked `decided_by: code` in the rubric is measured, not asked. Its row
+is the same for every model, and trying another limit for it (under
+`prefilter:`) is free: change it and run again. If you can't get such a check
+to OK, set it back to `judge`; no model can be approved until every row is OK.
 
 ## 4. Read the result
 
@@ -124,7 +128,7 @@ votes: 3                          # answers per image, majority counts
 target_miss_rate: 0.15
 images: 200                       # labelled images this model answered
 date: '2026-12-27'
-rubric_hash: 66ea07d5a819b8dd     # calibration.rubric_hash(rubric) when this was made
+rubric_hash: 66ea07d5a819b8dd     # fingerprint of what the judge was asked
 checks:                           # one entry per required check
   subject_present:
     human_failures: 45
@@ -137,6 +141,9 @@ checks:                           # one entry per required check
     false_reject_rate_95: [0.0101, 0.0645]
 ```
 
-If `rubric_hash` no longer matches the rubric, the file is out of date:
-calibrate again. The hash covers each check's name, question, required flag
-and example images, plus the rubric's `effort`.
+If `rubric_hash` no longer matches, the file is out of date and the judge
+ignores it: calibrate again. The hash covers everything sent to the judge
+except the image and its brief: the questions, the example images, `effort`,
+`max_image_edge_px`, which checks are left to code, and the prompt text inside
+`claude_judge.py`. A new version of the Anthropic library can change it too, if
+it changes what is sent.

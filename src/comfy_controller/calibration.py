@@ -28,7 +28,7 @@ import yaml
 from PIL import Image
 
 from .adapters import prefilter
-from .adapters.claude_judge import ClaudeJudge, CostTracker, RubricConfig, build_client
+from .adapters.claude_judge import ClaudeJudge, CostTracker, RubricConfig, build_client, rubric_hash
 from .config import ConfigError
 from .models import Asset
 from .ports import JudgeUnavailable
@@ -122,18 +122,6 @@ def _problem_list(csv_path: Path, problems: list[str]) -> str:
 
 
 # ----------------------------------------------------------------------- votes
-
-
-def rubric_hash(rubric: RubricConfig) -> str:
-    """Changes whenever the questions the judge answers change, so old votes and
-    an old judge_calibration.yaml can be recognised as stale."""
-    # shortcut: the prompt text inside claude_judge.py is not covered; after
-    # changing that, delete the .votes.jsonl file and calibrate again.
-    checks = [
-        [c.name, c.question, c.required, [hashlib.sha256(p.read_bytes()).hexdigest() for p in c.exemplar_images]]
-        for c in rubric.checks
-    ]
-    return hashlib.sha256(json.dumps([rubric.effort, checks]).encode()).hexdigest()[:16]
 
 
 def load_votes(cache_path: Path) -> Votes:
@@ -285,10 +273,21 @@ def run(args: argparse.Namespace, client: Any) -> int:
             client = build_client(api_key)
         asyncio.run(collect_votes(todo, rubric, client, votes, cache_path))
 
+    # Code gives the same answer every time and costs nothing, so its answers are never taken from
+    # the saved votes: after changing a limit in the rubric, another run shows the effect for free.
+    by_code = {
+        i.key: {
+            c.name: prefilter.decide(c.name, [i.path], rubric.prefilter).passed
+            for c in rubric.checks
+            if c.required and c.decided_by == "code"
+        }
+        for i in images
+    }
+
     chosen = blocked = None
     disproved = set()
     for model in models:  # cheapest first
-        answers = [(i, votes[i.key, model, version][:n]) for i in images]
+        answers = [(i, [v | by_code[i.key] for v in votes[i.key, model, version][:n]]) for i in images]
         answers = [(i, v) for i, v in answers if len(v) == n]
         rows = {check: measure(check, answers) for check in checks}
         print(f"\n{model}: {len(answers)} of {len(images)} images answered")

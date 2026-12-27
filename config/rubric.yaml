@@ -89,7 +89,7 @@ cache_ttl: 1h
 # Images with a longer side than this are shrunk before they are sent. Claude
 # shrinks anything over 2576 px itself, so 2576 loses nothing. 1568 makes large
 # images up to about 3x cheaper to judge but can hide bad fingers and small
-# text: delete the .votes.jsonl file and calibrate again before trusting it.
+# text, so calibrate again (docs/calibration.md) before trusting it.
 max_image_edge_px: 2576
 
 self_consistency:

@@ -15,7 +15,7 @@ import pytest
 import yaml
 from PIL import Image
 
-from comfy_controller.adapters.claude_judge import RubricConfig
+from comfy_controller.adapters.claude_judge import ClaudeJudge, RubricConfig
 from comfy_controller.calibration import CalibrationError, load_labels, main, rubric_hash, wilson
 from comfy_controller.models import CheckResult, QCVerdict
 
@@ -299,6 +299,65 @@ def test_changed_question_is_asked_again(tmp_path: Path) -> None:
     s.run(again, "--yes")
 
     assert again.calls.total() == 330
+
+
+def _hash(s: Setup, **changes: Any) -> str:
+    s.rubric.write_text(yaml.safe_dump({**RUBRIC, **changes}))
+    return rubric_hash(RubricConfig.from_yaml(s.rubric))
+
+
+def test_the_hash_covers_everything_the_judge_is_asked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path, failures=1)
+    lighting = {"name": "lighting_quality", "question": "Is the light good?"}
+    same = _hash(s)
+    hashes = [
+        same,
+        _hash(s, max_image_edge_px=1568),
+        _hash(s, effort="high"),
+        _hash(s, checks=[*RUBRIC["checks"], lighting]),
+        _hash(s, checks=[*RUBRIC["checks"], {**lighting, "question": "Is it lit?"}]),
+        _hash(s, checks=[{**RUBRIC["checks"][0], "exemplar_images": ["0.png"]}, *RUBRIC["checks"][1:]]),
+    ]
+    monkeypatch.setattr("comfy_controller.adapters.claude_judge._NO_BRIEF", "No brief.")
+    hashes.append(_hash(s))
+    monkeypatch.undo()
+    build = ClaudeJudge._build_system_blocks
+    monkeypatch.setattr(ClaudeJudge, "_build_system_blocks", lambda self: [*build(self), {"type": "text", "text": "Be kind."}])
+    hashes.append(_hash(s))
+    monkeypatch.undo()
+
+    assert len(set(hashes)) == len(hashes)
+    assert _hash(s) == same
+    # Moving a check between Claude and code changes the prompt; the model's price or name doesn't.
+    by_code = [*RUBRIC["checks"], {**lighting, "decided_by": "code"}]
+    assert _hash(s, checks=by_code) != hashes[3]
+    assert _hash(s, model=CHEAP) == same
+
+
+def test_changed_prompt_is_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = Setup(tmp_path)
+    s.run(FakeClient(s.truth), "--yes")
+    monkeypatch.setattr("comfy_controller.adapters.claude_judge._NO_BRIEF", "No brief.")
+    again = FakeClient(s.truth)
+
+    s.run(again, "--yes")
+
+    assert again.calls.total() == 330
+
+
+def test_a_code_check_is_measured_afresh_for_free(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path)
+    s.labels.write_text(s.labels.read_text().replace("anatomy_correct", "lighting_quality"))
+    rubric = {**RUBRIC, "checks": [RUBRIC["checks"][0], {"name": "lighting_quality", "question": "?", "decided_by": "code"}]}
+    s.rubric.write_text(yaml.safe_dump(rubric))
+
+    assert s.run(FakeClient(s.truth), "--yes") == 1  # no picture is blown out, so code misses all 25
+    assert capsys.readouterr().out.count("lighting_quality        25/25") == 2  # both models
+
+    s.rubric.write_text(yaml.safe_dump({**rubric, "prefilter": {**RUBRIC["prefilter"], "max_clipped_fraction": -1.0}}))
+    again = FakeClient(s.truth)
+    assert s.run(again) == 0  # now it fails every picture, good ones too, so it misses none
+    assert not again.calls
 
 
 # ------------------------------------------------------------------ label files

@@ -912,8 +912,7 @@ async def test_calibration_gets_raw_votes_even_when_two_tiers_are_on(clean_image
 
 async def test_without_calibration_the_requests_are_the_ones_from_before_two_tiers(asset: Asset, clean_image: Path) -> None:
     """Pinned to what the single-tier judge sent before code-decided checks and two tiers existed.
-    If you changed the prompt on purpose: calibrate again, because the rubric hash doesn't cover it,
-    then update the pin."""
+    If you changed the prompt on purpose, update the pin; old approvals and votes expire by themselves."""
     judge, client = make_judge([all_pass()] * 3, make_config(self_consistency_n=3))
     await judge.judge(asset, [clean_image])
     assert _pin(client.messages.requests) == "6830fb918ceae428"
