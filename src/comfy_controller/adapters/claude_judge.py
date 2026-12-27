@@ -127,6 +127,10 @@ class RubricConfig:
     def required_check_names(self) -> frozenset[str]:
         return frozenset(c.name for c in self.checks if c.required)
 
+    def votes_first(self, model: str) -> bool:
+        """Whether approving `model` puts it in front of this rubric's own model: only a cheaper one."""
+        return self.pricing[model]["output_per_mtok"] < self.pricing[self.model]["output_per_mtok"]
+
     @classmethod
     def from_yaml(cls, path: str | Path) -> RubricConfig:
         path = Path(path)
@@ -231,8 +235,10 @@ def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
             problem = f"it measured {votes} votes per image, the rubric asks for {rubric.self_consistency_n}"
         elif not _has_price(rubric.pricing, model):
             problem = f"{model!r} has no price in the rubric"
-        elif rubric.pricing[model]["output_per_mtok"] >= rubric.pricing[rubric.model]["output_per_mtok"]:
+        elif not rubric.votes_first(model):
             problem = f"it chose {model}, which isn't cheaper than the rubric's {rubric.model}"
+        elif result.get("second_model") != rubric.model:
+            problem = f"it measured {model} together with {result.get('second_model')}, not {rubric.model}"
         else:
             log.info("judge.two_tiers", first=model, then=rubric.model)
             return model

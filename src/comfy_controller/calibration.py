@@ -193,9 +193,20 @@ def failures_needed(target: float) -> int:
     return math.floor(_Z95**2 * (1 / target - 1)) + 1
 
 
-def measure(check: str, answers: list[tuple[LabelledImage, list[Vote]]]) -> dict[str, Any]:
-    """Majority vote against the human label, for one model and one check."""
-    judged = [(image.labels[check], sum(v[check] for v in votes) > len(votes) / 2) for image, votes in answers]
+def would_pass(check: str, first: list[Vote], second: list[Vote] | None) -> bool:
+    """What a run would do with this check. `second` is None when one model decides alone:
+    then the majority counts. With two (see ClaudeJudge.judge), the first model passes a
+    check only if all its votes do; otherwise the second model's majority decides."""
+    if second is not None:
+        if all(v[check] for v in first):
+            return True
+        first = second
+    return sum(v[check] for v in first) > len(first) / 2
+
+
+def measure(check: str, answers: list[tuple[LabelledImage, Vote]]) -> dict[str, Any]:
+    """What a run would pass against the human label, for one check."""
+    judged = [(image.labels[check], passed[check]) for image, passed in answers]
     on_fails = [judge for human, judge in judged if not human]
     on_passes = [judge for human, judge in judged if human]
     missed, rejected = sum(on_fails), len(on_passes) - sum(on_passes)
@@ -253,6 +264,9 @@ def run(args: argparse.Namespace, client: Any) -> int:
     images = [i for i in labelled if not prefilter.evaluate([i.path], rubric.prefilter)]
     if left_out := [i.path.name for i in labelled if i not in images]:
         print(f"{len(left_out)} images left out, because the free pre-check rejects them first: {', '.join(left_out)}")
+    if rubric.model not in models and any(rubric.votes_first(m) for m in models):
+        models.append(rubric.model)
+        print(f"{rubric.model} is included too: in a real run it answers again whatever a cheaper model fails.")
     models.sort(key=lambda m: sum(call_cost(rubric, m, i) for i in images))
     for check in checks:
         failed = sum(not i.labels[check] for i in images)
@@ -290,32 +304,50 @@ def run(args: argparse.Namespace, client: Any) -> int:
     chosen = blocked = None
     disproved = set()
     for model in models:  # cheapest first
-        answers = [(i, [v | by_code[i.key] for v in votes[i.key, model, version][:n]]) for i in images]
-        answers = [(i, v) for i, v in answers if len(v) == n]
+        # A cheaper model is measured together with the rubric's own, because that is how it will be used.
+        second_model = rubric.model if rubric.votes_first(model) else None
+        answers, gaps, unanswered, silent = [], [], [], set()
+        for i in images:
+            first = votes[i.key, model, version][:n]
+            second = votes[i.key, second_model, version][:n] if second_model else None
+            # The second model is only needed where the first one failed something.
+            second_needed = second is not None and not all(all(v.values()) for v in first)
+            if len(first) < n:
+                unanswered.append(i.path.name)
+                silent.add(model)
+            elif second_needed and len(second) < n:
+                unanswered.append(i.path.name)
+                silent.add(second_model)
+                gaps.append(i)
+            else:
+                passed = {c: would_pass(c, first, second) for c in asked.required_check_names}
+                answers.append((i, passed | by_code[i.key]))
         rows = {check: measure(check, answers) for check in checks}
         print(f"\n{model}: {len(answers)} of {len(images)} images answered")
+        if second_model:
+            print(f"  (what it fails, {second_model} answers again, as in a real run)")
         print(f"  {'check':24}{'bad images missed':24}{'good images rejected':24}result")
         for check, r in rows.items():
             missed = _cell(r["missed"], r["human_failures"], r["miss_rate_95"])
             rejected = _cell(r["false_rejects"], r["human_passes"], r["false_reject_rate_95"])
             print(f"  {check:24}{missed:24}{rejected:24}{problem_with(r, args.target) or 'OK'}")
-        # Refused images are often the hard ones, so numbers without them flatter the model.
-        unanswered = [i.path.name for i in images if len(votes[i.key, model, version]) < n]
-        accurate = not any(problem_with(r, args.target) for r in rows.values())
-        if not unanswered and not accurate:
+        # Too many misses even if the second model filled its gaps exactly like the person did.
+        best = [measure(check, answers + [(i, i.labels) for i in gaps]) for check in checks]
+        if model not in silent and any(problem_with(r, args.target) for r in best):
             disproved.add(model)
-        if chosen or blocked:
+        if chosen or blocked or model in disproved:
             continue
+        # Refused images are often the hard ones, so numbers without them flatter the model.
         if unanswered:
-            blocked = model, unanswered
-        elif accurate:
-            chosen = model, len(answers), rows
+            blocked = " and ".join(sorted(silent)), unanswered
+        else:
+            chosen = model, second_model, len(answers), rows
 
     out = args.rubric.parent / "judge_calibration.yaml"
     if chosen is None:
         if blocked:
-            model, unanswered = blocked
-            print(f"\n{model} did not answer for {len(unanswered)} images: {', '.join(unanswered)}")
+            who, unanswered = blocked
+            print(f"\n{who} did not answer for {len(unanswered)} images: {', '.join(unanswered)}")
             print("No model was approved. Run the same command again, or remove those rows if they keep failing.")
         else:
             print(f"\nNo model is proven to miss less than {args.target:.0%} on every check. No model was approved.")
@@ -327,9 +359,10 @@ def run(args: argparse.Namespace, client: Any) -> int:
             else:
                 print(f"{out} still approves {approved}, which this run did not test completely.")
         return 1
-    model, count, rows = chosen
+    model, second_model, count, rows = chosen
     result = {
         "model": model,
+        "second_model": second_model,
         "votes": n,
         "target_miss_rate": args.target,
         "images": count,

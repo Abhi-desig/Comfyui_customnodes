@@ -63,12 +63,23 @@ python -m comfy_controller.calibration --labels labels.csv --yes
 
 It compares the two models named in the rubric (`cost_lever_model` and
 `model`). To compare others, add `--models claude-a claude-b`; each needs a
-price under `pricing:` in the rubric. To spend less, try only the cheapest
-first and add the next one if it isn't approved.
+price under `pricing:` in the rubric. The rubric's `model` is always asked too
+when a cheaper one is on the list, even if you leave it out: the two will work
+together, so neither can be judged without the other's answers.
 
 Each model answers as many times per image as `self_consistency.n` in the
-rubric says (3), and the majority counts. In a real run a split vote is also
-sent to a person, so real misses should be no higher than the ones shown here.
+rubric says (3). What counts is what a real run would do with those answers:
+
+- **The rubric's `model`** decides alone, by majority.
+- **A cheaper model** votes first. An image passes a check if all its votes
+  are "pass". If any is "fail", the rubric's `model` answers that check again
+  and its majority decides. So a bad image is missed when the cheaper model
+  never objects, or when it does and the rubric's `model` overrules it.
+
+A real run is a little stricter: when the deciding model's votes are split,
+the image goes to a person instead of passing. It also differs in one small
+way: the rubric's `model` is then asked only about the checks in doubt, while
+here it answered all of them at once.
 
 Every answer is saved straight away in `labels.votes.jsonl`, next to your
 CSV. If the run stops, use the same command again and it only pays for what
@@ -109,13 +120,14 @@ The cheapest model that is OK on every check is saved to
 nothing and exits with code 1. (Code 2 means there was something to fix, such
 as the CSV.)
 
-If a model leaves some images unanswered and no cheaper model is already OK,
+If a model leaves images unanswered that are needed to judge it, and no cheaper model is already OK,
 no model is approved: the command names those images and exits with code 1.
 Run it again. If the same images keep failing
 (a model can refuse one), remove those rows from the CSV.
 
 If no model is approved, and an existing file approves a model that answered
-every image this time and still fell short, the file is deleted: that approval
+every image this time and still fell short (however the rubric's `model` would
+have filled any gaps of its own), the file is deleted: that approval
 no longer holds. This
 also happens when the new CSV simply has too few images, so don't use `--yes`
 with a small trial CSV. To get the file back, run again with the full CSV;
@@ -146,8 +158,8 @@ run checks the same ones. When both pass the image, the log says
 - The image is fine: accept it. The cheaper model was right.
 - The image is bad: the cheaper model missed it, and has probably passed
   others like it that weren't checked. One now and then is expected, because
-  calibration allows some misses. If the bad ones come to more than the miss
-  rate you accepted, or they are all the same kind of mistake, add those
+  calibration allows some misses. If the bad ones come to more than a
+  few, or they are all the same kind of mistake, add those
   images to your CSV with the right labels and calibrate again.
 
 **To switch it off,** delete `config/judge_calibration.yaml`. The rubric's
@@ -155,12 +167,13 @@ run checks the same ones. When both pass the image, the log says
 
 If the file can't be used, the log says `judge.calibration_ignored` with the
 reason, and the rubric's `model` judges everything. The usual reason is that
-the rubric has changed since: calibrate again.
+the rubric has changed since, or its `model`: calibrate again.
 
 ## The result file
 
 ```yaml
 model: claude-sonnet-5
+second_model: claude-opus-5       # answers again what the first one fails; empty if `model` judges alone
 votes: 3                          # answers per image, majority counts
 target_miss_rate: 0.15
 images: 200                       # labelled images this model answered

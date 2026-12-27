@@ -19,7 +19,7 @@ from comfy_controller.adapters.claude_judge import ClaudeJudge, RubricConfig
 from comfy_controller.calibration import CalibrationError, load_labels, main, rubric_hash, wilson
 from comfy_controller.models import CheckResult, QCVerdict
 
-CHEAP, DEAR = "claude-sonnet-5", "claude-opus-5"
+CHEAP, DEAR, DEAREST = "claude-sonnet-5", "claude-opus-5", "claude-dearest"
 CHECKS = ["subject_present", "anatomy_correct"]
 
 RUBRIC = {
@@ -35,6 +35,7 @@ RUBRIC = {
     "pricing": {
         DEAR: {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
         CHEAP: {"input_per_mtok": 2.0, "output_per_mtok": 10.0},
+        DEAREST: {"input_per_mtok": 50.0, "output_per_mtok": 250.0},
     },
 }
 
@@ -171,12 +172,12 @@ def test_disproved_approval_is_deleted(tmp_path: Path, capsys: pytest.CaptureFix
 
 def test_approval_of_a_model_not_in_this_run_is_kept(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     s = Setup(tmp_path)
-    s.out.write_text(yaml.safe_dump({"model": DEAR}))
+    s.out.write_text(yaml.safe_dump({"model": "claude-old"}))
 
-    assert s.run(FakeClient(s.truth, blind=(CHEAP,)), "--yes", "--models", CHEAP) == 1
+    assert s.run(FakeClient(s.truth, blind=(CHEAP, DEAR)), "--yes", "--models", CHEAP) == 1
 
-    assert yaml.safe_load(s.out.read_text()) == {"model": DEAR}
-    assert f"still approves {DEAR}" in capsys.readouterr().out
+    assert yaml.safe_load(s.out.read_text()) == {"model": "claude-old"}
+    assert "still approves claude-old" in capsys.readouterr().out
 
 
 def test_disproved_approval_is_deleted_even_if_another_model_has_a_gap(tmp_path: Path) -> None:
@@ -206,18 +207,79 @@ def test_unanswered_images_block_approval(tmp_path: Path, capsys: pytest.Capture
 def test_unanswered_images_of_a_dearer_model_do_not_matter(tmp_path: Path) -> None:
     s = Setup(tmp_path)
 
-    assert s.run(FakeClient(s.truth, refuse_after={DEAR: 10}), "--yes") == 0
+    assert s.run(FakeClient(s.truth, refuse_after={DEAREST: 10}), "--yes", "--models", CHEAP, DEAR, DEAREST) == 0
 
     assert yaml.safe_load(s.out.read_text())["model"] == CHEAP
 
 
-@pytest.mark.parametrize(("split", "chosen"), [([True, False, False], CHEAP), ([False, True, True], DEAR)])
-def test_majority_of_a_split_vote_counts(tmp_path: Path, split: list[bool], chosen: str) -> None:
+@pytest.mark.parametrize(("split", "exit_code"), [([True, False, False], 0), ([False, True, True], 1)])
+def test_a_model_alone_is_measured_by_its_majority(tmp_path: Path, split: list[bool], exit_code: int) -> None:
     s = Setup(tmp_path)
 
-    assert s.run(FakeClient(s.truth, split={CHEAP: split}), "--yes") == 0
+    assert s.run(FakeClient(s.truth, blind=(CHEAP,), split={DEAR: split}), "--yes") == exit_code
 
-    assert yaml.safe_load(s.out.read_text())["model"] == chosen
+    assert s.out.exists() == (exit_code == 0)
+
+
+# A cheaper model is measured as it will be used: whatever it fails, the rubric's own model answers again.
+
+
+def test_one_fail_vote_is_enough_to_catch_an_image(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path)
+
+    assert s.run(FakeClient(s.truth, split={CHEAP: [True, True, False]}), "--yes") == 0
+
+    result = yaml.safe_load(s.out.read_text())
+    assert (result["model"], result["second_model"]) == (CHEAP, DEAR)
+    assert f"what it fails, {DEAR} answers again" in capsys.readouterr().out
+
+
+def test_a_catch_the_second_model_overrules_is_a_miss(tmp_path: Path) -> None:
+    s = Setup(tmp_path)
+
+    assert s.run(FakeClient(s.truth, blind=(DEAR,)), "--yes") == 1  # CHEAP fails every bad image, 3 votes out of 3
+
+    assert not s.out.exists()
+
+
+def test_the_second_model_is_always_asked_too(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path)
+    client = FakeClient(s.truth)
+
+    assert s.run(client, "--models", CHEAP) == 1
+    out = capsys.readouterr().out
+    assert f"{DEAR} is included too" in out and "330 paid calls" in out
+    assert s.run(client, "--yes", "--models", CHEAP) == 0
+    assert client.calls == {CHEAP: 165, DEAR: 165}
+
+
+def test_a_gap_in_the_second_model_matters_only_where_it_is_needed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    s = Setup(tmp_path)  # images 50 to 54 are clean, so CHEAP passes them alone
+    assert s.run(FakeClient(s.truth, refuse_after={DEAR: 50 * 3}), "--yes") == 0
+
+    s.labels.with_suffix(".votes.jsonl").unlink()
+    s.out.unlink()
+    assert s.run(FakeClient(s.truth, refuse_after={DEAR: 49 * 3}), "--yes") == 1
+    assert f"{DEAR} did not answer for 1 images: 49.png" in capsys.readouterr().out
+    assert not s.out.exists()
+
+
+def test_a_gap_in_the_second_model_cannot_save_a_disproved_approval(tmp_path: Path) -> None:
+    class HalfBlind(FakeClient):
+        """CHEAP misses every bad subject and catches every bad anatomy."""
+
+        async def create(self, *, model: str, **kwargs: Any) -> Any:
+            self.truth = {k: {**v, "subject_present": True} for k, v in s.truth.items()} if model == CHEAP else s.truth
+            return await super().create(model=model, **kwargs)
+
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+
+    assert s.run(HalfBlind(s.truth, refuse_after={DEAR: 49 * 3}), "--yes") == 1
+
+    assert not s.out.exists()
 
 
 def test_order_of_models_does_not_matter(tmp_path: Path) -> None:

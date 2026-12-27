@@ -765,7 +765,7 @@ def _rubric_file(folder: Path, **result: Any) -> Path:
             "claude-dear": {"input_per_mtok": 50.0, "output_per_mtok": 250.0},
         },
     }))
-    approved = {"model": CHEAP, "votes": 3, "rubric_hash": calibration.rubric_hash(RubricConfig.from_yaml(path))}
+    approved = {"model": CHEAP, "second_model": TOP, "votes": 3, "rubric_hash": calibration.rubric_hash(RubricConfig.from_yaml(path))}
     (folder / "judge_calibration.yaml").write_text(yaml.safe_dump({**approved, **result}))
     return path
 
@@ -927,6 +927,7 @@ async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
         ({"votes": 1}, "measured 1 votes"),
         ({"model": "claude-new"}, "no price"),
         ({"model": "claude-dear"}, "isn't cheaper"),
+        ({"second_model": "claude-old"}, "together with claude-old, not claude-opus-5"),
         ("model: [", "can't be read"),
         ("", "can't be read"),
         ("model: claude-sonnet-5", "can't be read"),
