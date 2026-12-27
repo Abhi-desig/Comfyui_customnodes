@@ -78,6 +78,12 @@ effort: low          # a QC judge doesn't need deep reasoning per image
 max_tokens: 4096
 cache_ttl: 1h
 
+# Images with a longer side than this are shrunk before they are sent. Claude
+# shrinks anything over 2576 px itself, so 2576 loses nothing. 1568 makes large
+# images up to about 3x cheaper to judge but can hide bad fingers and small
+# text: delete the .votes.jsonl file and calibrate again before trusting it.
+max_image_edge_px: 2576
+
 self_consistency:
   n: 3               # majority vote; set to 1 for cheap mode (no vote, no cost x3)
 

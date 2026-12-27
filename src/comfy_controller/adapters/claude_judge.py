@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import html
+import io
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +41,7 @@ from typing import Any
 import anthropic
 import structlog
 import yaml
+from PIL import Image
 from pydantic import ValidationError
 
 from ..config import ConfigError
@@ -86,6 +88,7 @@ class RubricConfig:
     cache_ttl: str = "1h"
     self_consistency_n: int = 3
     min_evidence_length: int = 8
+    max_image_edge_px: int = 2576  # Claude shrinks anything larger itself, so this loses nothing
     checks: tuple[RubricCheck, ...] = ()
     fix_bounds: dict[str, tuple[float, float]] = field(default_factory=dict)
     slot_allowlist: tuple[str, ...] = ()
@@ -143,6 +146,10 @@ class RubricConfig:
                     "add input_per_mtok and output_per_mtok for it under `pricing:`"
                 )
 
+        max_image_edge_px = int(raw.get("max_image_edge_px", 2576))
+        if max_image_edge_px < 1:
+            raise ConfigError(f"rubric's max_image_edge_px must be a positive number, not {max_image_edge_px}")
+
         content_raw = raw.get("content_validation", {})
         sc_raw = raw.get("self_consistency", {})
 
@@ -154,6 +161,7 @@ class RubricConfig:
             cache_ttl=cache_ttl,
             self_consistency_n=int(sc_raw.get("n", 3)),
             min_evidence_length=int(content_raw.get("min_evidence_length", 8)),
+            max_image_edge_px=max_image_edge_px,
             checks=checks,
             fix_bounds=bounds,
             slot_allowlist=slot_allowlist,
@@ -234,9 +242,17 @@ class CostTracker:
 # -------------------------------------------------------------------- helpers
 
 
-def _encode_image_block(path: Path) -> dict[str, Any]:
+def _encode_image_block(path: Path, max_edge_px: int) -> dict[str, Any]:
     media_type = _MEDIA_TYPES.get(path.suffix.lower(), "image/png")
-    data = base64.standard_b64encode(Path(path).read_bytes()).decode("ascii")
+    content = path.read_bytes()
+    with Image.open(io.BytesIO(content)) as img:
+        if max(img.size) > max_edge_px:
+            kind = img.format or "PNG"
+            img.thumbnail((max_edge_px, max_edge_px), Image.Resampling.LANCZOS)
+            shrunk = io.BytesIO()
+            img.save(shrunk, format=kind, quality=95)  # PNG has no quality setting and ignores it
+            media_type, content = Image.MIME[kind], shrunk.getvalue()
+    data = base64.standard_b64encode(content).decode("ascii")
     return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
 
 
@@ -321,7 +337,7 @@ class ClaudeJudge:
         for check in self._config.checks:
             for image_path in check.exemplar_images:
                 blocks.append({"type": "text", "text": f"Exemplar for check '{check.name}':"})
-                blocks.append(_encode_image_block(image_path))
+                blocks.append(_encode_image_block(image_path, self._config.max_image_edge_px))
 
         # A single trailing breakpoint caches this whole prefix (rubric text +
         # every exemplar image) as one unit — images go in the *next* message,
@@ -354,7 +370,7 @@ class ClaudeJudge:
                 critique="Rejected by the deterministic prefilter — the judge API was not called.",
             )
 
-        content = self._user_content(asset, [_encode_image_block(p) for p in image_paths])
+        content = self._user_content(asset, [_encode_image_block(p, self._config.max_image_edge_px) for p in image_paths])
         n = max(1, self._config.self_consistency_n)
 
         results = await asyncio.gather(*[self._call_once(content) for _ in range(n)], return_exceptions=True)

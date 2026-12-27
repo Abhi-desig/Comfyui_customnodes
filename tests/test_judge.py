@@ -11,6 +11,8 @@ resulting *multiset* of pass/fail, not who said what.
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 from collections import deque
 from dataclasses import dataclass, field
@@ -459,6 +461,42 @@ def test_rubric_config_from_yaml_loads_the_real_project_file() -> None:
     assert config.required_check_names  # at least one required check
     assert "adjust_steps" in config.fix_bounds
     assert config.slot_allowlist
+
+
+def _sent_image(client: _FakeClient) -> tuple[str, bytes]:
+    source = client.messages.requests[-1]["messages"][0]["content"][0]["source"]
+    return source["media_type"], base64.b64decode(source["data"])
+
+
+@pytest.mark.parametrize(("suffix", "media_type"), [(".png", "image/png"), (".jpg", "image/jpeg"), (".webp", "image/webp")])
+async def test_a_large_image_is_shrunk_before_upload(asset: Asset, tmp_path: Path, suffix: str, media_type: str) -> None:
+    path = tmp_path / f"large{suffix}"
+    _make_clean_image(path, size=300)
+    with Image.open(path) as img:
+        img.crop((0, 0, 300, 240)).save(path)
+    seen: list[tuple[int, int]] = []  # by the free pre-check, which must get the original
+    judge, client = make_judge([all_pass()], make_config(max_image_edge_px=60))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("comfy_controller.adapters.prefilter.variance_of_laplacian", lambda img: seen.append(img.size) or 99.0)
+        await judge.judge(asset, [path])
+
+    sent_type, sent = _sent_image(client)
+    assert seen == [(300, 240)]
+    assert sent_type == media_type
+    with Image.open(io.BytesIO(sent)) as img:
+        assert (img.size, Image.MIME[img.format]) == ((60, 48), media_type)
+
+
+async def test_an_image_within_the_limit_is_sent_unchanged(asset: Asset, clean_image: Path) -> None:
+    judge, client = make_judge([all_pass()], make_config(max_image_edge_px=256))  # exactly its size
+    await judge.judge(asset, [clean_image])
+    assert _sent_image(client) == ("image/png", clean_image.read_bytes())
+
+
+def test_a_nonsense_image_limit_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="max_image_edge_px"):
+        RubricConfig.from_dict({"checks": [{"name": "a", "question": "?"}], "max_image_edge_px": 0, "pricing": {
+            "claude-opus-5": {"input_per_mtok": 5.0, "output_per_mtok": 25.0}}}, base_dir=tmp_path)
 
 
 def _user_text(judge: ClaudeJudge, inputs: dict[str, Any]) -> str:
