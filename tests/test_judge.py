@@ -749,6 +749,9 @@ def test_cost_tracker_accumulates_across_calls() -> None:
 TOP, CHEAP = "claude-opus-5", "claude-sonnet-5"
 
 
+_PROVEN = {"human_failures": 25, "miss_rate_95": [0.0, 0.1332]}  # none of 25 missed
+
+
 def _rubric_file(folder: Path, **result: Any) -> Path:
     """A rubric asking CHECKS three times, with a calibration file that approves CHEAP.
     `result` overrides what that file says."""
@@ -765,7 +768,8 @@ def _rubric_file(folder: Path, **result: Any) -> Path:
             "claude-dear": {"input_per_mtok": 50.0, "output_per_mtok": 250.0},
         },
     }))
-    approved = {"model": CHEAP, "second_model": TOP, "votes": 3, "rubric_hash": calibration.rubric_hash(RubricConfig.from_yaml(path))}
+    rows = {c.name: _PROVEN for c in CHECKS if c.required}
+    approved = {"model": CHEAP, "second_model": TOP, "votes": 3, "target_miss_rate": 0.15, "checks": rows, "rubric_hash": calibration.rubric_hash(RubricConfig.from_yaml(path))}
     (folder / "judge_calibration.yaml").write_text(yaml.safe_dump({**approved, **result}))
     return path
 
@@ -925,6 +929,12 @@ async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
     [
         ({"rubric_hash": "0123456789abcdef"}, "the rubric has changed"),
         ({"votes": 1}, "measured 1 votes"),
+        ({"checks": {"subject_present": _PROVEN}}, "don't prove claude-sonnet-5 on anatomy_correct"),
+        ({"checks": {"subject_present": _PROVEN, "anatomy_correct": {"human_failures": 9, "miss_rate_95": [0.7, 1.0]}}},
+         "on anatomy_correct"),
+        ({"checks": {"subject_present": _PROVEN, "anatomy_correct": {"human_failures": 25, "miss_rate_95": [0.7, 1.0]}}},
+         "on anatomy_correct"),
+        ({"target_miss_rate": 0}, "can't be read"),
         ({"model": "claude-new"}, "no price"),
         ({"model": "claude-dear"}, "isn't cheaper"),
         ({"second_model": "claude-old"}, "together with claude-old, not claude-opus-5"),

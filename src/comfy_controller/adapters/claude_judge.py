@@ -220,11 +220,15 @@ def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
     """The cheaper model that calibration proved good enough for this rubric, or None."""
     if not path.exists():
         return None
+    from ..calibration import problem_with  # not at the top: calibration imports this module
+
     try:
         result = yaml.safe_load(path.read_text())
         model, votes, version = str(result["model"]), result["votes"], result["rubric_hash"]
+        rows, target = result["checks"], result["target_miss_rate"]
+        unproven = sorted(c for c in rubric.required_check_names if c not in rows or problem_with(rows[c], target))
         current = rubric_hash(rubric)
-    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, yaml.YAMLError) as exc:
         problem = f"it can't be read: {exc!r}"
     else:
         if model == rubric.model:
@@ -233,6 +237,8 @@ def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
             problem = "the rubric has changed since"
         elif votes != rubric.self_consistency_n:
             problem = f"it measured {votes} votes per image, the rubric asks for {rubric.self_consistency_n}"
+        elif unproven:
+            problem = f"its own numbers don't prove {model} on {', '.join(unproven)}"
         elif not _has_price(rubric.pricing, model):
             problem = f"{model!r} has no price in the rubric"
         elif not rubric.votes_first(model):
