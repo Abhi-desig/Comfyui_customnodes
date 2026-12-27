@@ -1046,6 +1046,23 @@ async def test_stop_during_a_breaker_wait_hands_the_claim_back_and_still_reports
         await store.close()
 
 
+async def test_a_breaker_wait_keeps_the_heartbeat_fresh(tmp_path):
+    """Every worker waiting on one broken workflow got the box torn down."""
+    heartbeat = tmp_path / "heartbeat"
+    runner, store = _make_runner(
+        _ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db", heartbeat_file=heartbeat, heartbeat_interval_s=0.0
+    )
+    answers = iter([False, True])
+    runner.breaker.allow = lambda _workflow: next(answers)
+    runner._sleep = lambda _s: asyncio.sleep(0)
+    try:
+        await store.load_batch([Asset(id="a0", workflow="w.json")])
+        assert await runner._await_breaker(await store.claim_next())
+        assert heartbeat.exists()
+    finally:
+        await store.close()
+
+
 async def test_spent_budget_ends_a_breaker_wait_with_one_alert(tmp_path):
     """The breaker wait only looked at the stop event, so a run past its
     wall-clock limit sat out the whole cooldown (minutes to hours) on a paid box."""

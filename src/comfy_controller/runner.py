@@ -1456,6 +1456,8 @@ class BatchRunner:
             if halt is not None:
                 await self._yield_claim_for_halt(record, halt, where="breaker_wait")
                 return False
+            # This can last over an hour; silent, it looks dead to the dead-man's switch.
+            await self._maybe_touch_heartbeat()
             await self._sleep(1.0)
         return True
 
