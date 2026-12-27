@@ -59,6 +59,10 @@ _TEMPLATED_PHRASES = {"n/a", "none", "na", "looks good", "no issues", "ok", "fin
 
 _MAX_BRIEF_CHARS = 2000
 
+# One vote, retries included. The SDK obeys any `retry-after`, however long, and
+# a worker waiting past the dead-man's heartbeat limit gets the box torn down.
+_MAX_CALL_S = 600.0
+
 _FIX_ACTIONS_WITH_DELTA = {"adjust_steps", "adjust_strength"}
 
 
@@ -372,17 +376,20 @@ class ClaudeJudge:
     async def _call_once(self, content: list[dict[str, Any]]) -> QCVerdict:
         try:
             # Not messages.parse(): it raises on a cut-off or invalid reply, and the usage we were billed is lost.
-            response = await self._client.messages.create(
-                model=self._config.model,
-                max_tokens=self._config.max_tokens,
-                system=self._system_blocks,
-                thinking={"type": "adaptive"},
-                output_config={
-                    "effort": self._config.effort,
-                    "format": {"type": "json_schema", "schema": anthropic.transform_schema(QCVerdict)},
-                },
-                messages=[{"role": "user", "content": content}],
-            )
+            async with asyncio.timeout(_MAX_CALL_S):
+                response = await self._client.messages.create(
+                    model=self._config.model,
+                    max_tokens=self._config.max_tokens,
+                    system=self._system_blocks,
+                    thinking={"type": "adaptive"},
+                    output_config={
+                        "effort": self._config.effort,
+                        "format": {"type": "json_schema", "schema": anthropic.transform_schema(QCVerdict)},
+                    },
+                    messages=[{"role": "user", "content": content}],
+                )
+        except TimeoutError as exc:
+            raise JudgeUnavailable(f"judge gave no answer within {_MAX_CALL_S:.0f} s") from exc
         except anthropic.APIConnectionError as exc:  # includes timeouts
             raise JudgeUnavailable(f"judge network error: {exc}") from exc
         except anthropic.APIStatusError as exc:

@@ -10,6 +10,7 @@ resulting *multiset* of pass/fail, not who said what.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import deque
 from dataclasses import dataclass, field
@@ -376,6 +377,18 @@ async def test_an_unreadable_reply_only_costs_its_own_vote(asset: Asset, clean_i
     assert (await judge.judge(asset, [clean_image])).passed
     judge, _ = make_judge([broken, broken, all_pass()], config)
     with pytest.raises(JudgeUnavailable):
+        await judge.judge(asset, [clean_image])
+
+
+async def test_a_call_that_never_ends_is_judge_unavailable(asset: Asset, clean_image: Path, monkeypatch) -> None:
+    monkeypatch.setattr("comfy_controller.adapters.claude_judge._MAX_CALL_S", 0.01)
+    judge, client = make_judge([])
+
+    async def hang(**_: Any) -> None:
+        await asyncio.sleep(3600)
+
+    client.messages.create = hang
+    with pytest.raises(JudgeUnavailable, match="no answer within"):
         await judge.judge(asset, [clean_image])
 
 
