@@ -12,6 +12,8 @@ CLIP/LPIPS backend is skipped, not failed, via `pytest.importorskip`.
 
 from __future__ import annotations
 
+import tracemalloc
+
 import numpy as np
 import pytest
 
@@ -197,6 +199,21 @@ def test_slow_cumulative_drift_untripped_pairwise_but_flagged_overall():
     ]
     assert report.brightness_drift.tripped
     assert not report.passed
+
+
+def test_memory_does_not_grow_with_the_number_of_frames(checker):
+    """A decoded 1024x1024 frame is 25 MB, so holding a long sequence at once ran out of memory."""
+    frame = _frame(size=128)
+
+    def peak(count: int) -> int:
+        tracemalloc.start()
+        try:
+            checker.check_sequence([frame] * count)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    assert peak(20) < 1.5 * peak(3)
 
 
 def test_cumulative_drift_helper_measures_against_first_frame_not_previous():

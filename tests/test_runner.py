@@ -13,6 +13,7 @@ import json
 import sqlite3
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -499,19 +500,50 @@ async def test_rows_with_missing_files_do_not_use_up_the_rejudge_passes(tmp_path
         await store.close()
 
 
+class _FakeChecker:
+    """`calls` holds each method called and whether that was on the event loop's thread,
+    where a long sequence would stop the heartbeat for minutes."""
+
+    def __init__(self, consistent: bool) -> None:
+        self.consistent = consistent
+        self.calls: list[tuple[str, bool]] = []
+
+    def _record(self, name: str) -> None:
+        self.calls.append((name, threading.current_thread() is threading.main_thread()))
+
+    def check_sequence(self, _paths: list[Path]) -> SimpleNamespace:
+        self._record("check_sequence")
+        drift = SimpleNamespace(tripped=not self.consistent, value=0.0)
+        return SimpleNamespace(pairs=[], brightness_drift=drift, color_drift=drift)
+
+    def check_pair(self, *_paths: Path, index_a: int, index_b: int) -> SimpleNamespace:
+        self._record("check_pair")
+        return SimpleNamespace(passed=True)
+
+
+async def test_consistency_is_checked_off_the_event_loop(tmp_path):
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db")
+    runner.frame_consistency = checker = _FakeChecker(consistent=False)  # so the last frame is made again
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=2)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert await store.summary() == {AssetState.SAVED: 1}
+        assert checker.calls == [("check_sequence", False), ("check_pair", False)]
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize(("consistent", "state"), [(True, AssetState.SAVED), (False, AssetState.PARKED_APPROVAL)])
 async def test_rejudged_sequence_still_has_to_be_consistent(tmp_path, monkeypatch, consistent, state):
     monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0,))
-    drift = SimpleNamespace(tripped=not consistent, value=0.0)
-    checker = SimpleNamespace(
-        check_sequence=lambda _paths: SimpleNamespace(pairs=[], brightness_drift=drift, color_drift=drift))
     runner, store = _make_runner(_ScriptedComfy(_saves_all), FakeJudge(), tmp_path / "s.db")
-    runner.frame_consistency = checker
+    runner.frame_consistency = checker = _FakeChecker(consistent)
     try:
         asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=2)
         await _leave_unjudged(store, asset, ["0.png", "1.png"])
         await asyncio.wait_for(runner.run(), timeout=10.0)
         assert await store.summary() == {state: 1}
+        assert checker.calls == [("check_sequence", False)]
     finally:
         await store.close()
 

@@ -1024,7 +1024,7 @@ class BatchRunner:
                 passed = False
                 break
         if passed and is_sequence and self.frame_consistency is not None and len(paths) >= 2:
-            passed = not self._check_sequence_consistency(asset, dict(enumerate(paths)), len(paths))
+            passed = not await asyncio.to_thread(self._check_sequence_consistency, asset, dict(enumerate(paths)), len(paths))
         await self.store.transition(
             asset.id, AssetState.SAVED if passed else AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=paths
         )
@@ -1176,7 +1176,7 @@ class BatchRunner:
                 return
 
         if self.frame_consistency is not None and frame_count >= 2:
-            failed_frames |= self._check_sequence_consistency(asset, frame_paths, frame_count)
+            failed_frames |= await asyncio.to_thread(self._check_sequence_consistency, asset, frame_paths, frame_count)
 
         while True:
             halt = await self._halt_reason()
@@ -1223,7 +1223,8 @@ class BatchRunner:
                         # frame having drifted from its now-stable neighbours.
                         # `step.against` is exactly that neighbour set.
                         for neighbor in step.against:
-                            pair = self.frame_consistency.check_pair(
+                            pair = await asyncio.to_thread(
+                                self.frame_consistency.check_pair,
                                 self.resolve_output_path(frame_paths[step.frame_index]),
                                 self.resolve_output_path(frame_paths[neighbor]),
                                 index_a=step.frame_index,

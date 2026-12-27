@@ -56,7 +56,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence, Union
+from typing import Any, Iterable, Iterator, Sequence, Union
 
 import numpy as np
 import structlog
@@ -464,7 +464,7 @@ class _DriftPoint:
     mean_rgb: tuple[float, float, float]
 
 
-def cumulative_drift(arrays: Sequence[np.ndarray]) -> tuple[list[_DriftPoint], float, float]:
+def cumulative_drift(arrays: Iterable[np.ndarray]) -> tuple[list[_DriftPoint], float, float]:
     """Brightness/colour drift measured against the FIRST frame (not the
     previous one) across the whole sequence, so a slow drift that no single
     adjacent pair would flag still trips once the distance from the start
@@ -524,15 +524,20 @@ class FrameConsistencyChecker:
     def check_sequence(self, frames: Sequence[FrameSource]) -> SequenceConsistencyReport:
         if len(frames) < 2:
             raise ValueError("check_sequence needs at least 2 frames")
-        decoded = [_as_array_and_image(f) for f in frames]
+        pairs: list[PairVerdict] = []
 
-        pairs = tuple(
-            self._check_pair(decoded[i][0], decoded[i][1], decoded[i + 1][0], decoded[i + 1][1], i, i + 1)
-            for i in range(len(decoded) - 1)
-        )
+        def arrays() -> Iterator[np.ndarray]:
+            """Checks each pair on the way, so only two decoded frames (25 MB each at
+            1024x1024) are in memory at once."""
+            previous = None
+            for i, frame in enumerate(frames):
+                current = _as_array_and_image(frame)
+                if previous is not None:
+                    pairs.append(self._check_pair(*previous, *current, i - 1, i))
+                yield current[0]
+                previous = current
 
-        arrays = [d[0] for d in decoded]
-        _, max_brightness_drift, max_color_drift = cumulative_drift(arrays)
+        _, max_brightness_drift, max_color_drift = cumulative_drift(arrays())
         brightness_signal = SignalScore(
             name="cumulative_brightness_drift",
             value=max_brightness_drift,
@@ -549,7 +554,7 @@ class FrameConsistencyChecker:
         )
 
         return SequenceConsistencyReport(
-            pairs=pairs,
+            pairs=tuple(pairs),
             brightness_drift=brightness_signal,
             color_drift=color_signal,
             embedding_backend=self._embedding_backend,
