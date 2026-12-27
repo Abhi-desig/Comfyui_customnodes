@@ -443,11 +443,64 @@ async def test_sequence_frame_that_times_out_once_is_stopped_retried_and_saved(t
 
     comfy = _FrameTwoTimesOut(lambda pid, _g: JobOutcome(prompt_id=pid, succeeded=True, output_paths=[f"{pid}.png"]))
     runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    _skip_backoff(runner)
     asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=3)
     try:
         await asyncio.wait_for(runner.run([asset]), timeout=10.0)
         assert read_all_records(store)[0].state is AssetState.SAVED
         assert interrupted == ["p2"]
+    finally:
+        await store.close()
+
+
+def _skip_backoff(runner: BatchRunner) -> list[float]:
+    """Record every sleep and skip it, except the supervisor's hour-long tick."""
+    slept: list[float] = []
+
+    async def fast_sleep(delay: float) -> None:
+        slept.append(delay)
+        await asyncio.sleep(0 if delay < 3600 else delay)
+
+    runner._sleep = fast_sleep
+    return slept
+
+
+def _oom(prompt_id: str) -> JobOutcome:
+    return JobOutcome(prompt_id=prompt_id, succeeded=False, error=ExecutionError(
+        prompt_id=prompt_id, exception_type="torch.cuda.OutOfMemoryError", exception_message="CUDA out of memory"))
+
+
+async def test_frame_oom_waits_the_policy_delay_and_keeps_the_qc_repair_budget(tmp_path):
+    """M4: an OOM frame was resubmitted at once, and that retry also used up
+    one of the frame's 2 QC regenerations."""
+    comfy = _ScriptedComfy(
+        lambda pid, _g: _oom(pid) if pid == "p1" else JobOutcome(prompt_id=pid, succeeded=True, output_paths=[pid]))
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    judge.queue_fail(name="matches_brief", fix=FixProposal(action="reseed"))
+    judge.queue_pass()
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    slept = _skip_backoff(runner)
+    asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=1)
+    try:
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert read_all_records(store)[0].state is AssetState.SAVED
+        assert comfy._n == 4  # OOM, its retry, then both QC regenerations
+        assert [d for d in slept if 8.0 <= d <= 12.0]  # the policy's 10 s, +/-20%
+    finally:
+        await store.close()
+
+
+async def test_stop_during_a_frame_retry_delay_hands_the_claim_back_at_once(tmp_path):
+    """M4: the ~10 s wait before a frame retry must not hold up a shutdown."""
+    comfy = _ScriptedComfy(lambda pid, _g: _oom(pid))
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1)
+    asyncio.get_running_loop().call_later(0.3, runner.request_stop)
+    asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=1)
+    try:
+        assert await asyncio.wait_for(runner.run([asset]), timeout=5.0) is False
+        assert read_all_records(store)[0].state is AssetState.RETRY_WAIT
+        assert comfy._n == 1
     finally:
         await store.close()
 

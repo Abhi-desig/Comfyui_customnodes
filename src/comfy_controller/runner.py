@@ -26,6 +26,7 @@ import random
 import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -871,77 +872,76 @@ class BatchRunner:
             return
 
         frame_paths: dict[int, str] = {}
-        attempt_counts: dict[int, int] = {}
+        attempt_counts: dict[int, int] = {}  # QC regenerations only: the planner's retry budget
+        submissions: Counter[int] = Counter()  # every submit, so no two share a job_key
 
         async def generate_frame(i: int) -> bool:
-            """Returns True on success; on a hard execution failure, finalises
-            the whole sequence's terminal state and returns False (also False
-            when the run was stopped and the claim handed back)."""
-            job_key = f"{record.job_key}_f{i}_{attempt_counts.get(i, 0)}"
-            seed = (asset.seed or 0) + i
-            fix = FixProposal(action="none")
-            patched, _ = _apply_qc_fix(graph, fix, asset=asset, seed=seed, rng=self._rng)
-            try:
-                prompt_id = await self.comfy.submit(patched, job_key)
-            except ComfyValidationError as exc:
-                await self._finish_unfixable_submit_error(asset, exc)
-                return False
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - classified below, never swallowed
-                # Same reasoning as _handle_submit_exception: only a
-                # validation error is the asset's fault. A connection failure
-                # here must go through the RetryPolicy ladder, not skip an
-                # otherwise-good sequence.
-                error = ExecutionError(
-                    prompt_id="", exception_type=type(exc).__name__, exception_message=str(exc)
-                )
-                log.warning(
-                    "submit.failed",
-                    asset_id=asset.id,
-                    workflow=asset.workflow,
-                    frame_index=i,
-                    exception_type=type(exc).__name__,
-                    error=str(exc),
-                )
-                return await handle_frame_failure(i, error)
-
-            await self.store.record_submission(asset.id, prompt_id)
-            outcome = await self._await_outcome(asset, prompt_id)
-            if outcome is None:  # run stopped; claim handed back
-                return False
-            # Same checkpoint as _process_single: one frame's submit/poll
-            # round-trip just completed, so this worker is still alive even
-            # mid-sequence. See _maybe_touch_heartbeat.
-            await self._maybe_touch_heartbeat()
-            if not outcome.succeeded:
-                error = outcome.error or ExecutionError(prompt_id=prompt_id, exception_message="unknown failure")
-                return await handle_frame_failure(i, error)
-            self.breaker.record_success(partition)
-            frame_paths[i] = outcome.output_paths[0] if outcome.output_paths else ""
-            return True
-
-        async def handle_frame_failure(i: int, error: ExecutionError) -> bool:
-            cls = self.classifier.classify(error)
-            self.breaker.record_failure(partition, cls)
-            decision = self.retry_policy.next_action(
-                cls, attempt=attempt_counts.get(i, 0), kind=AssetKind.SEQUENCE
+            """Returns True on success. False means the sequence is finished
+            with for now: parked after a hard execution failure, or handed
+            back because the run was stopped."""
+            patched, _ = _apply_qc_fix(
+                graph, FixProposal(action="none"), asset=asset, seed=(asset.seed or 0) + i, rng=self._rng
             )
-            if decision.should_retry:
-                attempt_counts[i] = attempt_counts.get(i, 0) + 1
-                return await generate_frame(i)
-            await self.store.transition(asset.id, AssetState.PARKED_APPROVAL, error=error)
-            await self._mark_progress_and_check_milestones()
-            return False
+            exec_failures = 0
+            while True:
+                # A manifest row is free to ask for thousands of frames, so the
+                # budget and the stop event are checked before every submit.
+                halt = await self._halt_reason()
+                if halt is not None:
+                    await self._yield_claim_for_halt(asset, halt, where="sequence_frame", detail=i)
+                    return False
+
+                job_key = f"{record.job_key}_f{i}_{submissions[i]}"
+                submissions[i] += 1
+                try:
+                    prompt_id = await self.comfy.submit(patched, job_key)
+                except ComfyValidationError as exc:
+                    await self._finish_unfixable_submit_error(asset, exc)
+                    return False
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - classified below, never swallowed
+                    # Same reasoning as _handle_submit_exception: only a
+                    # validation error is the asset's fault. A connection failure
+                    # here must go through the RetryPolicy ladder, not skip an
+                    # otherwise-good sequence.
+                    error = ExecutionError(
+                        prompt_id="", exception_type=type(exc).__name__, exception_message=str(exc)
+                    )
+                    log.warning(
+                        "submit.failed",
+                        asset_id=asset.id,
+                        workflow=asset.workflow,
+                        frame_index=i,
+                        exception_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                else:
+                    await self.store.record_submission(asset.id, prompt_id)
+                    outcome = await self._await_outcome(asset, prompt_id)
+                    if outcome is None:  # run stopped; claim handed back
+                        return False
+                    # Same checkpoint as _process_single: one frame's submit/poll
+                    # round-trip just completed, so this worker is still alive even
+                    # mid-sequence. See _maybe_touch_heartbeat.
+                    await self._maybe_touch_heartbeat()
+                    if outcome.succeeded:
+                        self.breaker.record_success(partition)
+                        frame_paths[i] = outcome.output_paths[0] if outcome.output_paths else ""
+                        return True
+                    error = outcome.error or ExecutionError(prompt_id=prompt_id, exception_message="unknown failure")
+
+                cls = self.classifier.classify(error)
+                self.breaker.record_failure(partition, cls)
+                decision = self.retry_policy.next_action(cls, attempt=exec_failures, kind=AssetKind.SEQUENCE)
+                if not decision.should_retry:
+                    await self.store.transition(asset.id, AssetState.PARKED_APPROVAL, error=error)
+                    await self._mark_progress_and_check_milestones()
+                    return False
+                exec_failures += 1
+                await self._sleep_unless_stopped(decision.delay_s)
 
         for i in range(frame_count):
-            # A manifest row is free to ask for thousands of frames; without
-            # this the budget and the stop event are not consulted again until
-            # every last one has been generated.
-            halt = await self._halt_reason()
-            if halt is not None:
-                await self._yield_claim_for_halt(asset, halt, where="sequence_frame_loop", detail=i)
-                return
             if not await generate_frame(i):
                 return
 
@@ -1230,6 +1230,15 @@ class BatchRunner:
                 return False
             await self._sleep(1.0)
         return True
+
+    async def _sleep_unless_stopped(self, delay_s: float) -> None:
+        sleep = asyncio.ensure_future(self._sleep(delay_s))
+        stop = asyncio.ensure_future(self._stop_event.wait())
+        try:
+            await asyncio.wait({sleep, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleep.cancel()
+            stop.cancel()
 
     # ---------------------------------------------------------- supervision
 
