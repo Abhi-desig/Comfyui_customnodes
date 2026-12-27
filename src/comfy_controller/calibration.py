@@ -359,7 +359,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
             print("\nNo model is OK on everything above. No model was approved.")
     try:
         approved = yaml.safe_load(out.read_text())["model"] if out.exists() else None
-    except (ValueError, TypeError, KeyError, yaml.YAMLError):
+    except Exception:  # noqa: BLE001 - PyYAML raises nearly anything on odd input
         approved = ""
     # Approving a dearer model would take the approval of this one away just the same.
     if approved in models and approved in ruled_out and (not chosen or models.index(approved) < models.index(chosen[0])):

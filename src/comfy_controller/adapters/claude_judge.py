@@ -250,7 +250,7 @@ def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
             or problem_with(row.missed, row.human_failures, found.target_miss_rate)
         )
         current = rubric_hash(rubric)
-    except (OSError, ValueError, ArithmeticError, yaml.YAMLError) as exc:  # pydantic's error is a ValueError
+    except Exception as exc:  # noqa: BLE001 - PyYAML raises nearly anything on odd input: KeyError, RecursionError...
         problem = f"it can't be read: {exc!r}"
     else:
         model = found.model

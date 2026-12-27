@@ -958,6 +958,7 @@ async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
         ({"rubric_hash": None}, "can't be read"),
         ("- a list", "can't be read"),
         ("date: 2026-13-45", "can't be read"),
+        *[(t, "can't be read") for t in ("votes: !!int ''", "votes: !!bool maybe", "date: !!timestamp x", "[" * 5000)],
         ({"model": "claude-new"}, "no price"),
         ({"model": "claude-dear"}, "isn't cheaper"),
         ({"second_model": "claude-old"}, "together with claude-old, not claude-opus-5"),

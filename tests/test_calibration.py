@@ -428,7 +428,7 @@ def test_an_approval_cut_off_anywhere_is_ignored(tmp_path: Path) -> None:
         assert RubricConfig.from_yaml(s.rubric).first_tier_model is None, whole[:length]
 
 
-@pytest.mark.parametrize("text", ["", "[]", "model: [", "just text", "model: [a, b]"])
+@pytest.mark.parametrize("text", ["", "[]", "model: [", "just text", "model: [a, b]", "model: !!bool maybe", "[" * 5000])
 def test_a_damaged_approval_does_not_stop_calibration(tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str) -> None:
     s = Setup(tmp_path)
     s.out.write_text(text)
