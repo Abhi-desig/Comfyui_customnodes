@@ -419,3 +419,24 @@ firewall/security-group layer instead:
 
 This is the same category of gap as the dead-man's switch's provider APIs:
 an honest, checkable state rather than a guessed-at "should be fine."
+
+## 9. How many images fit in one night?
+
+One ComfyUI runs one job at a time, so only GPU seconds per image matter;
+raising `concurrency` does not help. A 10-hour night (`max_wall_clock_s:
+36000`) at about 1.2 generations per image, because some are made again, fits:
+
+| GPU seconds per image | Images per night |
+|---|---|
+| 5 | 6,000 |
+| 10 | 3,000 |
+| 30 | 1,000 |
+| 60 | 500 |
+
+This is arithmetic, not a measurement. Before promising a batch size, run about
+200 images of the real workflow on the real GPU, then ask `comfyctl plan` about
+the full manifest: it uses the times and the retry rate that run recorded.
+
+If an image takes much longer here than in ComfyUI by hand, look for the
+workflow loading its models again for every job in the ComfyUI log:
+`--cache-none` in `ops/launch_comfyui.sh` trades speed for memory safety.
