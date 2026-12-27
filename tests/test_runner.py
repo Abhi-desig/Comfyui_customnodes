@@ -819,11 +819,14 @@ async def test_jobs_with_no_measured_time_count_the_wall_time_they_waited_once(t
         rec = await store.claim_next()
         await store.record_submission("a0", "p")
         for _ in range(4):
-            await runner._count_gpu_time(rec, "p", None, t0=0.0, counted_before=0.0)
+            await runner._count_gpu_time(rec, "p", None, since=(0.0, 0.0))
         assert runner._gpu_seconds == 100.0
         now = 150.0
-        await runner._count_gpu_time(rec, "p", None, t0=120.0, counted_before=100.0)
+        await runner._count_gpu_time(rec, "p", None, since=(120.0, 0.0))
         assert runner._gpu_seconds == 130.0
+        for start, now in ((150.0, 250.0), (240.0, 340.0), (330.0, 430.0)):  # each overlaps the last by 10 s
+            await runner._count_gpu_time(rec, "p", None, since=(start, 0.0))
+        assert runner._gpu_seconds == 130.0 + 280.0
         assert _logged_gpu_seconds(store) == [None]
     finally:
         await store.close()

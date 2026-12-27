@@ -409,6 +409,9 @@ class BatchRunner:
         self._done_count = 0
         self._milestones_hit: set[float] = set()
         self._gpu_seconds = 0.0
+        self._measured_gpu_s = 0.0
+        # The clock and _measured_gpu_s when the last job without a measured time ended.
+        self._unmeasured_until = (float("-inf"), 0.0)
         self._start_time = 0.0
         self._last_progress_at = 0.0
         self._stall_alerted = False
@@ -745,7 +748,7 @@ class BatchRunner:
         out the timeout instead would let the heartbeat go stale and the
         dead-man's switch kill the box before the final sync.
         """
-        t0, counted_before = self._clock(), self._gpu_seconds
+        since = (self._clock(), self._measured_gpu_s)
         wait = asyncio.ensure_future(
             self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
         )
@@ -776,26 +779,29 @@ class BatchRunner:
                     prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
                 ),
             )
-        await self._count_gpu_time(record, prompt_id, outcome.gpu_seconds, t0, counted_before)
+        await self._count_gpu_time(record, prompt_id, outcome.gpu_seconds, since)
         return outcome
 
     async def _count_gpu_time(
-        self, record: AssetRecord, prompt_id: str, gpu_seconds: float | None, t0: float, counted_before: float
+        self, record: AssetRecord, prompt_id: str, gpu_seconds: float | None, since: tuple[float, float]
     ) -> None:
         """Add one job, failed or not, to the GPU budget and to its run_log row.
 
         With no measured time (a timeout, a lost prompt) the budget counts the
-        whole wait since `t0`, so it still trips on a ComfyUI that never answers.
-        One GPU: what other jobs added since then (the budget was at
-        `counted_before`) is part of that wait, not on top of it.
-        That is an upper bound, not a measurement, so it stays out of run_log.
+        whole wait, so it still trips on a ComfyUI that never answers. `since` is
+        the clock and `_measured_gpu_s` when it began. One GPU: time already
+        counted for other jobs is part of that wait, not on top of it.
+        That is an estimate, not a measurement, so it stays out of run_log.
         """
         async with self._stats_lock:
             if gpu_seconds is None:
-                waited, counted = self._clock() - t0, self._gpu_seconds - counted_before
-                self._gpu_seconds += max(0.0, waited - counted)
+                start, measured = max(since, self._unmeasured_until)
+                now = self._clock()
+                self._gpu_seconds += max(0.0, now - start - (self._measured_gpu_s - measured))
+                self._unmeasured_until = (now, self._measured_gpu_s)
                 return
             self._gpu_seconds += gpu_seconds
+            self._measured_gpu_s += gpu_seconds
         await self.store.record_gpu_seconds(record.asset.id, prompt_id, gpu_seconds)
 
     async def _stop_job(self, prompt_id: str) -> None:
