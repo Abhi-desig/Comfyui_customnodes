@@ -18,7 +18,7 @@ from typing import Any
 
 from .adapters.claude_judge import SPOT_CHECK_PERCENT, RubricConfig
 from .calibration import PX_PER_TOKEN, call_cost
-from .config import BudgetConfig
+from .config import BudgetLimits
 from .models import Asset, AssetKind
 
 MIN_CONFIDENT_SAMPLES = 5  # below this a p50/p90 is a rough guess, and is flagged as one
@@ -107,7 +107,7 @@ def build_plan(
     assume_seconds: float | None = None,
     gpu_hourly_rate: float | None = None,
     deadline_hours: float | None = None,
-    budget: BudgetConfig | None = None,
+    budget: BudgetLimits | None = None,
 ) -> Plan:
     if not assets:
         raise PlanError("no assets to plan for -- pass a non-empty manifest")
@@ -178,7 +178,7 @@ def build_plan(
         verdict = "will_not_finish"
 
     # A run stops at any of its budgets, so whatever is not done by then has to wait.
-    budget = budget or BudgetConfig()
+    budget = budget or BudgetLimits()
     for name, low, high, limit, amount in (
         ("max_wall_clock_s", seconds_p50, seconds_p90, budget.max_wall_clock_s, "{:.0f}s"),
         ("max_gpu_seconds", seconds_p50, seconds_p90, budget.max_gpu_seconds, "{:.0f}s"),

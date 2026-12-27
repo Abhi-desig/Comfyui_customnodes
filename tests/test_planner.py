@@ -21,7 +21,7 @@ import yaml
 from comfy_controller import cli
 from comfy_controller.adapters.claude_judge import RubricConfig
 from comfy_controller.adapters.sqlite_store import SQLiteStore
-from comfy_controller.config import BudgetConfig
+from comfy_controller.config import BudgetLimits
 from comfy_controller.models import Asset, AssetKind
 from comfy_controller.planner import (
     PlanError,
@@ -362,7 +362,7 @@ def test_deadline_verdict_tight_when_p50_fits_but_p90_does_not(tmp_path):
 )
 def test_a_budget_that_ends_the_run_early_is_in_the_verdict(tmp_path, budget, verdict, warning):
     assets = [Asset(id=f"a{i}", workflow="wf.json") for i in range(10)]
-    args = dict(db_path=_make_db(tmp_path), rubric=_rubric(), assume_seconds=100.0, budget=BudgetConfig(**budget))
+    args = dict(db_path=_make_db(tmp_path), rubric=_rubric(), assume_seconds=100.0, budget=BudgetLimits(**budget))
     plan = build_plan(assets, deadline_hours=8.0, **args)
     assert (plan.verdict, exit_code(plan)) == (verdict, int(verdict == "will_not_finish"))
     assert [w.split()[1] for w in plan.warnings if w.startswith("budget:")] == ([warning] if warning else [])
@@ -374,7 +374,7 @@ def test_a_budget_only_the_high_estimate_exceeds_is_tight(tmp_path):
     db_path = _make_db(tmp_path)
     _seed(db_path, [10.0] * 8 + [500.0, 1000.0])  # p50 10 s, p90 550 s
     plan = build_plan([Asset(id="new0", workflow="wf.json")], db_path=db_path, rubric=_rubric(),
-                      deadline_hours=8.0, budget=BudgetConfig(max_gpu_seconds=100))
+                      deadline_hours=8.0, budget=BudgetLimits(max_gpu_seconds=100))
     assert (plan.verdict, exit_code(plan)) == ("tight", 0)
     assert "may end the run early" in render_text(plan)
 
