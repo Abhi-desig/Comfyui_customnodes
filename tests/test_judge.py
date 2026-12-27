@@ -369,6 +369,16 @@ async def test_one_lost_vote_and_a_split_is_low_confidence(asset: Asset, clean_i
     assert (await judge.judge(asset, [clean_image])).failed_checks == ["anatomy_correct", "_low_confidence"]
 
 
+@pytest.mark.parametrize("broken", [ValueError("bad JSON"), _FakeResponse("", usage=None, stop_reason=None)])
+async def test_an_unreadable_reply_only_costs_its_own_vote(asset: Asset, clean_image: Path, broken: Any) -> None:
+    config = make_config(self_consistency_n=3)
+    judge, _ = make_judge([broken, all_pass(), all_pass()], config)
+    assert (await judge.judge(asset, [clean_image])).passed
+    judge, _ = make_judge([broken, broken, all_pass()], config)
+    with pytest.raises(JudgeUnavailable):
+        await judge.judge(asset, [clean_image])
+
+
 async def test_no_majority_left_raises_judge_unavailable(asset: Asset, clean_image: Path) -> None:
     refused = _FakeResponse("", stop_reason="refusal")
     judge, _ = make_judge([refused, all_pass(), refused], make_config(self_consistency_n=3))

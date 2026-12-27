@@ -356,12 +356,14 @@ class ClaudeJudge:
         samples = [r for r in results if isinstance(r, QCVerdict)]
         errors = [r for r in results if isinstance(r, BaseException)]
         for exc in errors:
-            if not isinstance(exc, JudgeUnavailable):
+            if not isinstance(exc, Exception):  # cancelled
                 raise exc
         if len(samples) <= n / 2:
-            raise errors[0]
+            if isinstance(errors[0], JudgeUnavailable):
+                raise errors[0]
+            raise JudgeUnavailable(f"judge gave an unreadable reply: {errors[0]!r}") from errors[0]
         if errors:
-            log.warning("judge.votes_lost", asset_id=asset.id, lost=len(errors), of=n, first_error=str(errors[0]))
+            log.warning("judge.votes_lost", asset_id=asset.id, lost=len(errors), of=n, first_error=repr(errors[0]))
         return self._combine(samples)
 
     # ------------------------------------------------------------------- one call
