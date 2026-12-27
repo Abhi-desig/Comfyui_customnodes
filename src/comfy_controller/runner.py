@@ -549,7 +549,9 @@ class BatchRunner:
     async def _process_single(self, record: AssetRecord) -> None:
         asset = record.asset
         partition = asset.workflow
-        await self._await_breaker(partition)
+        if not await self._await_breaker(partition):
+            await self._yield_claim_for_halt(asset, "stop requested", where="breaker_wait")
+            return
 
         try:
             graph, _ = self._load_graph(asset.workflow)
@@ -859,7 +861,9 @@ class BatchRunner:
             await self._mark_progress_and_check_milestones()
             return
 
-        await self._await_breaker(partition)
+        if not await self._await_breaker(partition):
+            await self._yield_claim_for_halt(asset, "stop requested", where="breaker_wait")
+            return
         try:
             graph, _ = self._load_graph(asset.workflow)
         except WorkflowLoadError as exc:
@@ -1219,11 +1223,13 @@ class BatchRunner:
 
     # ------------------------------------------------------------- breaker
 
-    async def _await_breaker(self, partition: str) -> None:
+    async def _await_breaker(self, partition: str) -> bool:
+        """False when the run was stopped while waiting."""
         while not self.breaker.allow(partition):
             if self._stop_event.is_set():
-                raise asyncio.CancelledError()
+                return False
             await self._sleep(1.0)
+        return True
 
     # ---------------------------------------------------------- supervision
 

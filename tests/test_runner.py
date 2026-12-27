@@ -492,6 +492,29 @@ async def test_breaker_opens_on_one_partition_other_partitions_keep_running(tmp_
         await store.close()
 
 
+@pytest.mark.parametrize("kind", list(AssetKind))
+async def test_stop_during_a_breaker_wait_hands_the_claim_back_and_still_reports(tmp_path, kind):
+    """H13: the breaker wait raised CancelledError on a stop, which killed the
+    other workers and skipped the morning report."""
+    wf = _workflow_json(tmp_path)
+    breaker = CircuitBreaker(now=time.monotonic, failure_threshold=1)
+    breaker.record_failure(wf, ErrorClass.PERMANENT)
+    runner, store = _make_runner(_ScriptedComfy(lambda *_: None), FakeJudge(), tmp_path / "s.db", breaker=breaker)
+    reports: list[dict[AssetState, int]] = []
+
+    async def morning_report(summary, _records) -> None:
+        reports.append(summary)
+
+    runner.notifier.morning_report = morning_report
+    asyncio.get_running_loop().call_later(0.2, runner.request_stop)
+    try:
+        asset = Asset(id="a0", kind=kind, workflow=wf, frame_count=2)
+        assert await asyncio.wait_for(runner.run([asset]), timeout=10.0) is False
+        assert reports == [{AssetState.RETRY_WAIT: 1}]
+    finally:
+        await store.close()
+
+
 # ------------------------------------------------------------- job_key_fn fix
 
 
