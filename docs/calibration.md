@@ -179,22 +179,22 @@ votes: 3                          # answers per image, majority counts
 target_miss_rate: 0.15
 images: 200                       # labelled images this model answered
 date: '2026-12-27'
-rubric_hash: 66ea07d5a819b8dd     # fingerprint of what the judge was asked
 checks:                           # one entry per required check
   subject_present:
     human_failures: 45
     missed: 0
-    miss_rate: 0.0
-    miss_rate_95: [0.0, 0.0787]
     human_passes: 155
     false_rejects: 4
-    false_reject_rate: 0.0258
-    false_reject_rate_95: [0.0101, 0.0645]
+rubric_hash: 66ea07d5a819b8dd     # fingerprint of what the judge was asked
 ```
+
+The judge works out the miss rates from these counts itself. It ignores a file
+that is damaged, incomplete or doesn't prove what it claims, and the log says
+`judge.calibration_ignored`.
 
 If `rubric_hash` no longer matches, the file is out of date and the judge
 ignores it: calibrate again. The hash covers everything sent to the judge
 except the image and its brief: the questions, the example images, `effort`,
 `max_image_edge_px`, and the prompt text inside `claude_judge.py`. It also
-covers which checks are decided by code, and their limits. A new version of the Anthropic library can change it too, if
-it changes what is sent.
+covers which checks are decided by code, and their limits. A new version of the
+Anthropic library can change it too, if it changes what is sent.

@@ -48,7 +48,7 @@ import anthropic
 import structlog
 import yaml
 from PIL import Image
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from ..config import ConfigError
 from ..models import Asset, CheckResult, FixAction, FixProposal, QCVerdict
@@ -216,6 +216,23 @@ def _has_price(pricing: dict[str, Any], model: str) -> bool:
     return bool(rates.get("input_per_mtok") and rates.get("output_per_mtok"))
 
 
+class _Counts(BaseModel, strict=True):
+    human_failures: int = Field(ge=0)
+    missed: int = Field(ge=0)
+
+
+class _Approval(BaseModel, strict=True):
+    """What the judge needs from `judge_calibration.yaml`. Only counts: anything worked out
+    from them is worked out again here, so it can't disagree with them."""
+
+    model: str
+    second_model: str | None
+    votes: int
+    target_miss_rate: float = Field(gt=0, lt=1, allow_inf_nan=False)
+    checks: dict[str, _Counts]
+    rubric_hash: str  # written last, so a file that was cut off never has it
+
+
 def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
     """The cheaper model that calibration proved good enough for this rubric, or None."""
     if not path.exists():
@@ -223,28 +240,33 @@ def _calibrated_model(path: Path, rubric: RubricConfig) -> str | None:
     from ..calibration import problem_with  # not at the top: calibration imports this module
 
     try:
-        result = yaml.safe_load(path.read_text())
-        model, votes, version = str(result["model"]), result["votes"], result["rubric_hash"]
-        rows, target = result["checks"], result["target_miss_rate"]
-        unproven = sorted(c for c in rubric.required_check_names if c not in rows or problem_with(rows[c], target))
+        found = _Approval.model_validate(yaml.safe_load(path.read_text()))
+        unproven = sorted(
+            name
+            for name in rubric.required_check_names
+            if not (row := found.checks.get(name))
+            or row.missed > row.human_failures
+            or problem_with(row.missed, row.human_failures, found.target_miss_rate)
+        )
         current = rubric_hash(rubric)
-    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, yaml.YAMLError) as exc:
+    except (OSError, ValueError, ArithmeticError, yaml.YAMLError) as exc:  # pydantic's error is a ValueError
         problem = f"it can't be read: {exc!r}"
     else:
+        model = found.model
         if model == rubric.model:
             return None
-        if version != current:
+        if found.rubric_hash != current:
             problem = "the rubric has changed since"
-        elif votes != rubric.self_consistency_n:
-            problem = f"it measured {votes} votes per image, the rubric asks for {rubric.self_consistency_n}"
+        elif found.votes != rubric.self_consistency_n:
+            problem = f"it measured {found.votes} votes per image, the rubric asks for {rubric.self_consistency_n}"
         elif unproven:
             problem = f"its own numbers don't prove {model} on {', '.join(unproven)}"
         elif not _has_price(rubric.pricing, model):
             problem = f"{model!r} has no price in the rubric"
         elif not rubric.votes_first(model):
             problem = f"it chose {model}, which isn't cheaper than the rubric's {rubric.model}"
-        elif result.get("second_model") != rubric.model:
-            problem = f"it measured {model} together with {result.get('second_model')}, not {rubric.model}"
+        elif found.second_model != rubric.model:
+            problem = f"it measured {model} together with {found.second_model}, not {rubric.model}"
         else:
             log.info("judge.two_tiers", first=model, then=rubric.model)
             return model

@@ -204,7 +204,7 @@ def would_pass(check: str, first: list[Vote], second: list[Vote] | None) -> bool
     return sum(v[check] for v in first) > len(first) / 2
 
 
-def measure(check: str, answers: list[tuple[LabelledImage, Vote]]) -> dict[str, Any]:
+def measure(check: str, answers: list[tuple[LabelledImage, Vote]]) -> dict[str, int]:
     """What a run would pass against the human label, for one check."""
     judged = [(image.labels[check], passed[check]) for image, passed in answers]
     on_fails = [judge for human, judge in judged if not human]
@@ -213,26 +213,23 @@ def measure(check: str, answers: list[tuple[LabelledImage, Vote]]) -> dict[str, 
     return {
         "human_failures": len(on_fails),
         "missed": missed,
-        "miss_rate": round(missed / len(on_fails), 4) if on_fails else None,
-        "miss_rate_95": [round(x, 4) for x in wilson(missed, len(on_fails))],
         "human_passes": len(on_passes),
         "false_rejects": rejected,
-        "false_reject_rate": round(rejected / len(on_passes), 4) if on_passes else None,
-        "false_reject_rate_95": [round(x, 4) for x in wilson(rejected, len(on_passes))],
     }
 
 
-def problem_with(row: dict[str, Any], target: float) -> str | None:
-    """Why this check does not clear the target, or None if it does."""
-    if row["human_failures"] < failures_needed(target):
-        return f"CAN'T TELL: {row['human_failures']} human failures, need at least {failures_needed(target)}"
-    if row["miss_rate_95"][1] >= target:
-        return f"NOT GOOD ENOUGH: may miss up to {row['miss_rate_95'][1]:.0%}"
+def problem_with(missed: int, human_failures: int, target: float) -> str | None:
+    """Why a check with these counts does not clear the target, or None if it does."""
+    if human_failures < failures_needed(target):
+        return f"CAN'T TELL: {human_failures} human failures, need at least {failures_needed(target)}"
+    if (worst := wilson(missed, human_failures)[1]) >= target:
+        return f"NOT GOOD ENOUGH: may miss up to {worst:.0%}"
     return None
 
 
-def _cell(hits: int, n: int, interval: list[float]) -> str:
-    return f"{hits}/{n} ({interval[0]:.0%} to {interval[1]:.0%})"
+def _cell(hits: int, n: int) -> str:
+    low, high = wilson(hits, n)
+    return f"{hits}/{n} ({low:.0%} to {high:.0%})"
 
 
 # ------------------------------------------------------------------------- CLI
@@ -328,12 +325,12 @@ def run(args: argparse.Namespace, client: Any) -> int:
             print(f"  (what it fails, {second_model} answers again, as in a real run)")
         print(f"  {'check':24}{'bad images missed':24}{'good images rejected':24}result")
         for check, r in rows.items():
-            missed = _cell(r["missed"], r["human_failures"], r["miss_rate_95"])
-            rejected = _cell(r["false_rejects"], r["human_passes"], r["false_reject_rate_95"])
-            print(f"  {check:24}{missed:24}{rejected:24}{problem_with(r, args.target) or 'OK'}")
+            missed = _cell(r["missed"], r["human_failures"])
+            rejected = _cell(r["false_rejects"], r["human_passes"])
+            print(f"  {check:24}{missed:24}{rejected:24}{problem_with(r['missed'], r['human_failures'], args.target) or 'OK'}")
         # Too many misses even if the second model filled its gaps exactly like the person did.
         best = [measure(check, answers + [(i, i.labels) for i in gaps]) for check in checks]
-        if model not in silent and any(problem_with(r, args.target) for r in best):
+        if model not in silent and any(problem_with(r["missed"], r["human_failures"], args.target) for r in best):
             disproved.add(model)
         if chosen or blocked or model in disproved:
             continue
@@ -352,8 +349,13 @@ def run(args: argparse.Namespace, client: Any) -> int:
         else:
             print(f"\nNo model is proven to miss less than {args.target:.0%} on every check. No model was approved.")
         if out.exists():
-            approved = (yaml.safe_load(out.read_text()) or {}).get("model")
-            if approved in disproved:
+            try:
+                approved = yaml.safe_load(out.read_text())["model"]
+            except (ValueError, TypeError, KeyError, yaml.YAMLError):
+                approved = None
+            if not isinstance(approved, str):
+                print(f"{out} can't be read, so the judge ignores it.")
+            elif approved in disproved:
                 out.unlink()
                 print(f"Deleted {out}: it approved {approved}, which this run does not support.")
             else:
@@ -367,8 +369,8 @@ def run(args: argparse.Namespace, client: Any) -> int:
         "target_miss_rate": args.target,
         "images": count,
         "date": date.today().isoformat(),
-        "rubric_hash": rubric_hash(rubric),
         "checks": rows,
+        "rubric_hash": rubric_hash(rubric),  # last: it shows the judge that the file is complete
     }
     out.write_text("# Written by comfy_controller.calibration. Don't edit by hand.\n" + yaml.safe_dump(result, sort_keys=False))
     print(f"\nCheapest model that is accurate enough: {model}. Saved to {out}")

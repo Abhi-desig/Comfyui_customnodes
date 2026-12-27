@@ -749,7 +749,11 @@ def test_cost_tracker_accumulates_across_calls() -> None:
 TOP, CHEAP = "claude-opus-5", "claude-sonnet-5"
 
 
-_PROVEN = {"human_failures": 25, "miss_rate_95": [0.0, 0.1332]}  # none of 25 missed
+_PROVEN = {"human_failures": 25, "missed": 0}
+
+
+def _with_anatomy(row: Any) -> dict[str, Any]:
+    return {"checks": {"subject_present": _PROVEN, "anatomy_correct": row}}
 
 
 def _rubric_file(folder: Path, **result: Any) -> Path:
@@ -930,11 +934,24 @@ async def test_a_cheap_model_that_hangs_leaves_time_for_the_top_model(
         ({"rubric_hash": "0123456789abcdef"}, "the rubric has changed"),
         ({"votes": 1}, "measured 1 votes"),
         ({"checks": {"subject_present": _PROVEN}}, "don't prove claude-sonnet-5 on anatomy_correct"),
-        ({"checks": {"subject_present": _PROVEN, "anatomy_correct": {"human_failures": 9, "miss_rate_95": [0.7, 1.0]}}},
-         "on anatomy_correct"),
-        ({"checks": {"subject_present": _PROVEN, "anatomy_correct": {"human_failures": 25, "miss_rate_95": [0.7, 1.0]}}},
-         "on anatomy_correct"),
-        ({"target_miss_rate": 0}, "can't be read"),
+        (_with_anatomy({"human_failures": 9, "missed": 0}), "on anatomy_correct"),
+        (_with_anatomy({"human_failures": 25, "missed": 25, "miss_rate_95": [0.0, 0.1332]}), "on anatomy_correct"),
+        (_with_anatomy({"human_failures": 25, "missed": 26}), "on anatomy_correct"),
+        *[
+            (_with_anatomy(row), "can't be read")
+            for row in (
+                {"human_failures": 25, "missed": -1}, {"human_failures": 25, "missed": "0"},
+                {"human_failures": 25, "missed": False}, {"human_failures": 25, "missed": float("nan")},
+                {"human_failures": 10**400, "missed": 0}, {"human_failures": 25}, {"missed": 0}, {}, [25, 0], None, 0,
+            )
+        ],
+        ({"checks": []}, "can't be read"),
+        *[({"target_miss_rate": t}, "can't be read") for t in (0, 1, 5, -0.15, float("nan"), float("inf"), "0.15", None, True)],
+        ({"votes": True}, "can't be read"),
+        ({"model": ["claude-sonnet-5"]}, "can't be read"),
+        ({"rubric_hash": None}, "can't be read"),
+        ("- a list", "can't be read"),
+        ("date: 2026-13-45", "can't be read"),
         ({"model": "claude-new"}, "no price"),
         ({"model": "claude-dear"}, "isn't cheaper"),
         ({"second_model": "claude-old"}, "together with claude-old, not claude-opus-5"),

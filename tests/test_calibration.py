@@ -133,12 +133,8 @@ def test_cheaper_model_wins_when_it_qualifies(tmp_path: Path) -> None:
     assert result["checks"]["anatomy_correct"] == {
         "human_failures": 25,
         "missed": 0,
-        "miss_rate": 0.0,
-        "miss_rate_95": [0.0, 0.1332],
         "human_passes": 30,
         "false_rejects": 0,
-        "false_reject_rate": 0.0,
-        "false_reject_rate_95": [0.0, 0.1135],
     }
 
 
@@ -311,6 +307,26 @@ def test_too_few_failures_is_unknown_not_a_pass(tmp_path: Path, capsys: pytest.C
 
     assert not s.out.exists()
     assert "CAN'T TELL: 21 human failures, need at least 22" in capsys.readouterr().out
+
+
+def test_an_approval_cut_off_anywhere_is_ignored(tmp_path: Path) -> None:
+    s = Setup(tmp_path)
+    s.run(FakeClient(s.truth), "--yes")
+    whole = s.out.read_text()
+    assert RubricConfig.from_yaml(s.rubric).first_tier_model == CHEAP
+
+    for length in range(len(whole) - 1):  # without only its last line break, it is still whole
+        s.out.write_text(whole[:length])
+        assert RubricConfig.from_yaml(s.rubric).first_tier_model is None, whole[:length]
+
+
+@pytest.mark.parametrize("text", ["", "[]", "model: [", "just text", "model: [a, b]"])
+def test_a_damaged_approval_does_not_stop_calibration(tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str) -> None:
+    s = Setup(tmp_path)
+    s.out.write_text(text)
+
+    assert s.run(FakeClient(s.truth, blind=(CHEAP, DEAR)), "--yes") == 1
+    assert "can't be read, so the judge ignores it" in capsys.readouterr().out
 
 
 # -------------------------------------------------------------- money and cache
