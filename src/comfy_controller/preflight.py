@@ -28,7 +28,7 @@ from typing import Any, Callable, TextIO
 import aiohttp
 import structlog
 
-from .adapters.comfy_http import ComfyHTTP, seed_inputs
+from .adapters.comfy_http import ComfyHTTP, positive_text_nodes, seed_inputs
 from .config import AppConfig, ConfigError
 from .manifest import ManifestError, load_manifest
 from .models import Asset
@@ -393,7 +393,17 @@ def _load_workflows(manifest_path: str, cfg: AppConfig, results: list[PreflightR
             workflows.append((wf, json.loads(Path(wf).read_text())))
         except (OSError, ValueError) as exc:
             results.append(PreflightResult("manifest_workflow", Status.FAIL, f"could not load {wf}: {exc}", "fix the manifest."))
-    return [(wf, g) for wf, g in workflows if isinstance(g, dict)]
+    workflows = [(wf, g) for wf, g in workflows if isinstance(g, dict)]
+    prompted = {a.workflow for a in assets if a.inputs.get("prompt") is not None}
+    if unclear := [wf for wf, g in workflows if wf in prompted and not positive_text_nodes(g)]:
+        results.append(PreflightResult(
+            "manifest_prompt", Status.FAIL,
+            f"rows set inputs.prompt, but it is not certain which text node takes it in {', '.join(unclear)}: "
+            "every row would make the workflow's own text",
+            'in ComfyUI, title that node "prompt" (a core text encoder, or a core Text node feeding a custom one) and '
+            "export the API file again. If the workflow's own text is what you want, use inputs.brief instead.",
+        ))
+    return workflows
 
 
 async def run(

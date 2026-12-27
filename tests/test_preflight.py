@@ -31,7 +31,7 @@ def _write_yaml(path: Path, data: dict) -> Path:
 def _workflow(tmp_path: Path, name: str = "wf.json", **extra_node_kwargs: Any) -> Path:
     path = tmp_path / name
     graph = {
-        "3": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 20}},
+        "3": {"class_type": "KSampler", "inputs": {"seed": 0, "steps": 20, "positive": ["6", 0]}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "hello"}},
         "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "x", "images": ["3", 0]}},
     }
@@ -292,6 +292,30 @@ def test_workflows_without_a_seed_to_change_are_named():
     result = preflight.check_seeds([("good.json", good), ("bad.json", bad)])
     assert result.status is preflight.Status.WARN
     assert "bad.json" in result.detail and "good.json" not in result.detail
+
+
+def test_rows_whose_prompt_has_nowhere_to_go_fail(tmp_path):
+    """Every row made the workflow's own text, and only the log said so."""
+    def workflow(name: str, title: str) -> str:
+        path = tmp_path / name
+        path.write_text(json.dumps({
+            "1": {"class_type": "SomeCustomSampler", "inputs": {"text": ["2", 0]}},
+            "2": {"class_type": "PrimitiveString", "inputs": {"value": "a desk"}, "_meta": {"title": title}},
+            "9": {"class_type": "SaveImage", "inputs": {"images": ["1", 0]}},
+        }))
+        return str(path)
+
+    rows = [
+        {"id": "a", "workflow": workflow("unclear.json", "Text"), "inputs": {"prompt": "a chair"}},
+        {"id": "b", "workflow": workflow("titled.json", "prompt"), "inputs": {"prompt": "a chair"}},
+        {"id": "c", "workflow": workflow("brief.json", "Text"), "inputs": {"brief": "a desk"}},
+    ]
+    results: list[preflight.PreflightResult] = []
+    preflight._load_workflows(str(_write_yaml(tmp_path / "m.yaml", rows)), AppConfig(), results)
+    assert [(r.name, r.status) for r in results] == [("manifest_prompt", preflight.Status.FAIL)]
+    assert "unclear.json" in results[0].detail
+    assert "titled.json" not in results[0].detail and "brief.json" not in results[0].detail
+    assert 'title that node "prompt"' in results[0].remediation
 
 
 def test_check_disk_space_pass_with_low_threshold(tmp_path):

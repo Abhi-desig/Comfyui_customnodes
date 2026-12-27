@@ -191,6 +191,31 @@ def test_prompt_reaches_the_positive_text_of_the_core_samplers(graph, changed):
         assert "old" not in patched[node_id]["inputs"].values()
 
 
+def _titled(node: dict[str, Any], title: str = "Prompt ") -> dict[str, Any]:
+    return {**node, "_meta": {"title": title}}
+
+
+@pytest.mark.parametrize(
+    ("graph", "changed"),
+    [
+        # Combined texts, and a custom sampler: only the user can say which one.
+        ({"s": _node("KSampler", positive=["c", 0], negative=["-", 0]), "d": _text("studio light"),
+          "c": _node("ConditioningCombine", conditioning_1=["+", 0], conditioning_2=["d", 0]),
+          "+": _titled(_text("old"))}, ["+"]),
+        ({"s": _node("SomeCustomSampler", text=["t", 0]), "t": _titled(_node("PrimitiveStringMultiline", value="old"))}, ["t"]),
+        # It wins over the search; ComfyUI's own title and an unused copy do not count.
+        ({"s": _node("KSampler", positive=["+", 0], negative=["-", 0], x=["d", 0]), "d": _titled(_text("old"))}, ["d"]),
+        ({"s": _node("KSampler", positive=["+", 0], negative=["-", 0]), "u": _titled(_text("unused")),
+          "-": _titled(_text("blurry"), "CLIP Text Encode (Prompt)")}, ["+"]),
+    ],
+)
+def test_a_node_titled_prompt_gets_the_prompt(graph, changed):
+    graph = {"-": _text("blurry"), "+": _text("old"), **graph, "out": _node("SaveImage", images=["s", 0])}
+    patched = patch_graph(graph, prompt_text="NEW")
+    assert [i for i, n in patched.items() if n != graph[i]] == changed
+    assert "NEW" in patched[changed[0]]["inputs"].values()
+
+
 def test_graph_hash_stable_and_order_independent():
     reordered = {k: SAMPLE_GRAPH[k] for k in reversed(list(SAMPLE_GRAPH))}
     assert graph_hash(SAMPLE_GRAPH) == graph_hash(reordered)

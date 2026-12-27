@@ -152,6 +152,9 @@ _TEXT_INPUTS = {
     "CLIPTextEncodeFlux": ("clip_l", "t5xxl"), "CLIPTextEncodeSD3": ("clip_l", "clip_g", "t5xxl"),
 }
 
+# What a node titled "prompt" may be. A core text box can feed any custom node.
+_PROMPT_INPUTS = {**_TEXT_INPUTS, "PrimitiveString": ("value",), "PrimitiveStringMultiline": ("value",)}
+
 
 def _conditioning_sources(node: dict[str, Any]) -> list[str]:
     if node["class_type"] in _TEXT_INPUTS or node["class_type"] in _SAMPLERS:
@@ -163,16 +166,24 @@ def _conditioning_sources(node: dict[str, Any]) -> list[str]:
 
 
 def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
-    """The text encoders holding the workflow's positive prompt, or [] when
-    that isn't certain: then nothing may be overwritten, since the wrong node
-    could be the negative prompt.
+    """The nodes holding the workflow's positive prompt, or [] when that isn't
+    certain: then nothing may be overwritten, since the wrong node could be the
+    negative prompt.
 
-    It is the text behind the sampler that starts the image (none of its
+    A node the user titled "prompt" wins (ComfyUI's API export keeps titles in
+    `_meta`, and the server ignores them). Otherwise it is the text behind the sampler that starts the image (none of its
     latent comes from another sampler), plus every later sampler's encoder
     holding only that text or a part of its inputs, such as an SDXL refiner's.
     A later pass with its own text, or a blank one, keeps it. Two different texts, combined or in parallel, are not certain.
     """
-    samplers = {i: n for i, n in _used_nodes(graph).items() if n["class_type"] in _SAMPLERS}
+    used = _used_nodes(graph)
+    titled = [
+        i for i, n in used.items()
+        if n["class_type"] in _PROMPT_INPUTS and str((n.get("_meta") or {}).get("title")).strip().lower() == "prompt"
+    ]
+    if titled:
+        return titled
+    samplers = {i: n for i, n in used.items() if n["class_type"] in _SAMPLERS}
 
     def texts(node_id: str) -> set[str]:
         node = graph[node_id]
@@ -241,7 +252,7 @@ def patch_graph(
     if prompt_text is not None:
         for node_id in positive_text_nodes(patched):
             node = patched[node_id]
-            node.setdefault("inputs", {}).update(dict.fromkeys(_TEXT_INPUTS[node["class_type"]], prompt_text))
+            node.setdefault("inputs", {}).update(dict.fromkeys(_PROMPT_INPUTS[node["class_type"]], prompt_text))
 
     if filename_prefix is not None:
         validate_filename_prefix(filename_prefix)
