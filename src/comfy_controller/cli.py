@@ -105,6 +105,7 @@ def _build_notifier(cfg: AppConfig) -> NotifierPort:
             bot_token=cfg.slack_bot_token,
             webhook_url=cfg.slack_webhook_url,
             channel=cfg.slack_channel,
+            output_folder=cfg.comfy_output_dir,
         )
     return ConsoleNotifier()
 

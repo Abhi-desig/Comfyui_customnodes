@@ -165,15 +165,20 @@ class SlackNotifier:
     async def _maybe_attach_contact_sheet(self, report: MorningReport) -> None:
         if self._client is None:
             return  # files_upload_v2 needs a bot token; webhook/text can't attach files
-        paths = flagged_frame_paths(report)
+        # ComfyUI reports paths relative to its output folder; joining leaves absolute ones as they are.
+        paths = [Path(self._output_folder or ".") / p for p in flagged_frame_paths(report)]
         if not paths:
             return
         try:
-            image_bytes = self._contact_sheet_builder(paths)
+            image_bytes, missing = self._contact_sheet_builder(paths)
         except Exception:
             log.exception("slack_contact_sheet_build_failed")
             return
+        comment = "Contact sheet of flagged frames for review."
+        if missing:
+            comment += f" {missing} of {len(paths)} image(s) could not be opened."
         if not image_bytes:
+            await self._send_blocks([SectionBlock(text=MarkdownTextObject(text=comment))], fallback_text=comment)
             return
         try:
             await asyncio.to_thread(
@@ -182,7 +187,7 @@ class SlackNotifier:
                 content=image_bytes,
                 filename="contact_sheet.png",
                 title="Flagged frames",
-                initial_comment="Contact sheet of flagged frames for review.",
+                initial_comment=comment,
             )
         except Exception:
             log.exception("slack_contact_sheet_upload_failed")
@@ -213,7 +218,7 @@ class SlackNotifier:
 def _render_morning_report_blocks(report: MorningReport) -> list[Block]:
     blocks: list[Block] = [HeaderBlock(text="Morning report")]
 
-    folder_line = f" -> <{report.output_folder}|output folder>" if report.output_folder else ""
+    folder_line = f" -> `{mrkdwn_escape(report.output_folder)}`" if report.output_folder else ""
     blocks.append(SectionBlock(text=MarkdownTextObject(text=f"*Completed:* {report.completed_count}{folder_line}")))
 
     if report.awaiting_approval:
@@ -303,11 +308,11 @@ def _render_failure_rate_table(rows: list[FailureRateRow]) -> str:
     return "\n".join(lines)
 
 
-def _default_contact_sheet(paths: list[Path], *, tile: int = 256, columns: int = 4) -> bytes | None:
+def _default_contact_sheet(paths: list[Path], *, tile: int = 256, columns: int = 4) -> tuple[bytes | None, int]:
     """Simple grid montage of flagged frames so a reviewer can eyeball what
-    needs attention without opening every file. Best-effort: any missing or
-    corrupt image is skipped rather than failing the whole report. PIL is
-    imported lazily so importing this module never requires it up front."""
+    needs attention without opening every file, plus how many images were
+    missing or corrupt: those are left out rather than failing the report. PIL
+    is imported lazily so importing this module never requires it up front."""
     from io import BytesIO
 
     from PIL import Image
@@ -318,10 +323,11 @@ def _default_contact_sheet(paths: list[Path], *, tile: int = 256, columns: int =
             img = Image.open(p).convert("RGB")
             img.thumbnail((tile, tile))
             images.append(img)
-        except Exception:
-            continue
+        except Exception as exc:
+            log.warning("contact_sheet_image_unreadable", path=str(p), error=str(exc))
+    missing = len(paths) - len(images)
     if not images:
-        return None
+        return None, missing
 
     rows = (len(images) + columns - 1) // columns
     sheet = Image.new("RGB", (columns * tile, rows * tile), color=(32, 32, 32))
@@ -331,4 +337,4 @@ def _default_contact_sheet(paths: list[Path], *, tile: int = 256, columns: int =
 
     buf = BytesIO()
     sheet.save(buf, format="PNG")
-    return buf.getvalue()
+    return buf.getvalue(), missing

@@ -6,10 +6,15 @@ and inspect, never the real slack_sdk transport.
 
 from __future__ import annotations
 
+from io import BytesIO
+
 import pytest
+from PIL import Image
 
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.slack_notifier import SlackNotifier
+from comfy_controller.cli import _build_notifier
+from comfy_controller.config import AppConfig
 from comfy_controller.models import (
     Asset,
     AssetRecord,
@@ -82,7 +87,7 @@ class FakeSlackClient:
     def files_upload_v2(self, *, channel, content, filename, title=None, initial_comment=None, **kwargs):
         if self.raise_error:
             raise RuntimeError("slack is down")
-        self.files.append({"channel": channel, "filename": filename, "content": content})
+        self.files.append({"channel": channel, "filename": filename, "content": content, "initial_comment": initial_comment})
         return {"ok": True}
 
 
@@ -305,7 +310,7 @@ async def test_slack_morning_report_attaches_contact_sheet_when_flagged_frames_e
 
     def fake_builder(paths):
         calls.append(paths)
-        return b"fake-png-bytes"
+        return b"fake-png-bytes", 0
 
     notifier = SlackNotifier(channel="C1", client=client, contact_sheet_builder=fake_builder)
     records = [
@@ -318,6 +323,31 @@ async def test_slack_morning_report_attaches_contact_sheet_when_flagged_frames_e
     assert len(calls) == 1 and str(calls[0][0]) == "/out/err.png"
 
 
+async def test_slack_contact_sheet_opens_images_in_the_output_folder_and_counts_missing_ones(tmp_path):
+    """M18: relative paths were opened from the controller's own folder, so
+    every image was "missing", and nothing said so."""
+    out = tmp_path / "output"
+    (out / "sub").mkdir(parents=True)
+    Image.new("RGB", (8, 8)).save(out / "sub" / "relative.png")
+    Image.new("RGB", (8, 8)).save(tmp_path / "absolute.png")
+    cfg = AppConfig(notifier="slack", slack_channel="C1", slack_bot_token="test", comfy_output_dir=str(out))
+    notifier = _build_notifier(cfg)
+    notifier._client = client = FakeSlackClient()
+
+    def flagged(*paths: str) -> list[AssetRecord]:
+        return [make_record(p, state=AssetState.SKIPPED_REVIEW, output_paths=[p]) for p in paths]
+
+    await notifier.morning_report({}, flagged("sub/relative.png", str(tmp_path / "absolute.png"), "gone.png"))
+    (upload,) = client.files
+    assert "1 of 3 image(s) could not be opened" in upload["initial_comment"]
+    assert Image.open(BytesIO(upload["content"])).size[0] > 0
+
+    # Nothing to show at all: say so instead of sending no sheet and no reason.
+    await notifier.morning_report({}, flagged("gone.png"))
+    assert len(client.files) == 1
+    assert "1 of 1 image(s) could not be opened" in client.messages[-1]["text"]
+
+
 async def test_slack_no_contact_sheet_attempt_when_nothing_flagged():
     client = FakeSlackClient()
     called = False
@@ -325,7 +355,7 @@ async def test_slack_no_contact_sheet_attempt_when_nothing_flagged():
     def fake_builder(paths):
         nonlocal called
         called = True
-        return b"x"
+        return b"x", 0
 
     notifier = SlackNotifier(channel="C1", client=client, contact_sheet_builder=fake_builder)
     await notifier.morning_report({AssetState.SAVED: 5}, [make_record("ok-1", state=AssetState.SAVED)])
