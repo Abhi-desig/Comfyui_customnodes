@@ -12,6 +12,7 @@ from io import BytesIO
 
 import pytest
 from PIL import Image
+from slack_sdk.webhook import WebhookResponse
 
 from comfy_controller.adapters.console_notifier import ConsoleNotifier
 from comfy_controller.adapters.slack_notifier import SlackNotifier
@@ -98,13 +99,14 @@ class FakeWebhookClient:
 
     def __init__(self, *, raise_error: bool = False) -> None:
         self.raise_error = raise_error
+        self.status_code = 200
         self.sent: list[dict] = []
 
     def send(self, *, text, blocks=None, **kwargs):
         if self.raise_error:
             raise RuntimeError("webhook is down")
         self.sent.append({"text": text, "blocks": blocks})
-        return None
+        return WebhookResponse(url="", status_code=self.status_code, body="invalid_blocks", headers={})
 
 
 # -------------------------------------------------------------- reporting.py
@@ -330,8 +332,7 @@ async def test_slack_morning_report_sections_and_judge_unavailable_is_distinct()
     summary = {AssetState.SAVED: 1}
     await notifier.morning_report(summary, records)
 
-    assert len(client.messages) == 1
-    text_blocks = [b["text"]["text"] for b in client.messages[0]["blocks"] if b.get("type") == "section"]
+    text_blocks = [b["text"]["text"] for m in client.messages for b in m["blocks"] if b.get("type") == "section"]
     joined = "\n".join(text_blocks)
 
     assert "/out/batch42" in joined
@@ -348,6 +349,80 @@ async def test_slack_morning_report_sections_and_judge_unavailable_is_distinct()
     assert "429 exhausted" not in skipped_block
     assert "429 exhausted" in judge_block
     assert "colour palette" not in judge_block
+
+
+def _sections(message: dict) -> list[str]:
+    return [b["text"]["text"] for b in message["blocks"] if b["type"] == "section"]
+
+
+async def test_slack_long_report_arrives_and_says_what_was_cut():
+    """slack_sdk raises above 3000 characters per section, and the whole report was lost."""
+    verdict = make_verdict().model_copy(update={"critique": "<&>" * 1000})
+    states = {
+        "Skipped for review": AssetState.SKIPPED_REVIEW, "Awaiting approval": AssetState.PARKED_APPROVAL,
+        "Judge unavailable": AssetState.JUDGE_UNAVAILABLE, "Permanent errors": AssetState.PERMANENT_ERROR,
+    }
+    records = [
+        make_record(f"{state.value}-{i}", workflow=f"wf-{i}.json", state=state, last_error=make_error("x" * 4000),
+                    last_verdict=verdict if state is AssetState.SKIPPED_REVIEW else None)
+        for state in states.values() for i in range(30)
+    ] + [make_record("todo", state=AssetState.PENDING)]
+    client = FakeSlackClient()
+    await SlackNotifier(channel="C1", client=client).morning_report({}, records)
+
+    first, details = client.messages
+    for line in build_morning_report({}, records).todo:
+        assert line in _sections(first)[-1]  # whole, in a message of its own
+    assert all(len(m["blocks"]) <= 50 and len(str(m["blocks"])) < 12_000 for m in client.messages)
+    for title in states:
+        section = next(t for t in _sections(details) if title in t)
+        shown = section.count("\n- ")
+        assert shown and section.endswith(f"... and {30 - shown} more")
+        if title != "Awaiting approval":
+            assert " ..." in section.split("\n")[1]  # one long line is cut, visibly
+    table = _sections(details)[-1]
+    assert table.endswith("```") and re.search(r"\.\.\. and \d+ more\n```$", table)
+
+
+async def test_slack_twenty_ordinary_critiques_fit():
+    verdict = make_verdict().model_copy(update={"critique": "c" * 130})
+    records = [make_record(f"a-{i}", state=AssetState.SKIPPED_REVIEW, last_verdict=verdict) for i in range(20)]
+    client = FakeSlackClient()
+    await SlackNotifier(channel="C1", client=client).morning_report({}, records)
+    assert "a-0" in _sections(client.messages[1])[0]
+
+
+@pytest.mark.parametrize("count, length", [(20, 200), (1, 9000), (50, 9000)])
+async def test_slack_long_alerts_arrive(count, length):
+    client = FakeSlackClient()
+    notifier = SlackNotifier(channel="C1", client=client, coalesce_window_s=999)
+    for i in range(count):
+        await notifier.alert("T" * 200, f"a-{i}: " + "x" * length)
+    await notifier.aclose()
+    (message,) = client.messages
+    (section,) = _sections(message)
+    assert "a-0" in section and len(message["blocks"][0]["text"]["text"]) <= 150
+    shown = len(re.findall(r"a-\d+: ", section))
+    assert shown == count or section.endswith(f"... and {count - shown} more")
+
+
+async def test_slack_webhook_rejection_is_logged(capsys):
+    """The webhook client returns an error status instead of raising."""
+    webhook = FakeWebhookClient()
+    webhook.status_code = 400
+    await SlackNotifier(webhook_client=webhook).batch_started(1)
+    out = capsys.readouterr()
+    assert "slack_send_failed" in out.out + out.err and "invalid_blocks" in out.out + out.err
+
+
+async def test_slack_contact_sheet_is_capped_and_says_so():
+    client, seen = FakeSlackClient(), []
+    notifier = SlackNotifier(channel="C1", client=client, contact_sheet_builder=lambda paths: (seen.extend(paths) or b"x", 0))
+    await notifier.morning_report(
+        {}, [make_record(str(i), state=AssetState.SKIPPED_REVIEW, output_paths=[f"{i}.png"]) for i in range(100)]
+    )
+    assert len(seen) == 40
+    assert "first 40 of 100" in client.files[0]["initial_comment"]
 
 
 async def test_slack_morning_report_attaches_contact_sheet_when_flagged_frames_exist():
@@ -423,7 +498,7 @@ async def test_slack_webhook_never_attempts_file_upload():
     notifier = SlackNotifier(webhook_client=webhook)
     records = [make_record("err-1", state=AssetState.PERMANENT_ERROR, output_paths=["/out/err.png"], last_error=make_error())]
     await notifier.morning_report({}, records)  # must not raise
-    assert len(webhook.sent) == 1
+    assert len(webhook.sent) == 2  # the to-do list, then the details
 
 
 async def test_slack_graceful_degradation_with_no_token_and_no_webhook():

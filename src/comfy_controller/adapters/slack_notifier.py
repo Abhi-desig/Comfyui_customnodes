@@ -41,6 +41,7 @@ from ..reporting import (
 log = structlog.get_logger(__name__)
 
 _MAX_LISTED = 20  # cap per-section detail lines; the full counts still show
+_MAX_SHEET_IMAGES = 40
 
 
 def mrkdwn_escape(text: Any) -> str:
@@ -60,6 +61,26 @@ def mrkdwn_escape(text: Any) -> str:
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 4] + " ..."
+
+
+def _section(title: str, lines: list[str], *, limit: int = 1800, code: bool = False) -> SectionBlock:
+    """One section of at most `limit` characters (Slack refuses 3000+), with
+    every cut visible. Whole messages have a limit too, which Slack does not
+    document (`msg_blocks_too_long`), so the default is well below 3000."""
+    fence = "\n```" if code else ""
+    body = title + fence
+    for i, line in enumerate(lines):
+        # Cut before escaping, which makes a character up to 5 long: one line always fits.
+        line = "\n" + mrkdwn_escape(_cut(line, limit // 6))
+        if i == _MAX_LISTED or len(body) + len(line) > limit - 40:  # room for the next line and the fence
+            body += f"\n... and {len(lines) - i} more"
+            break
+        body += line
+    return SectionBlock(text=MarkdownTextObject(text=(body + fence).strip()))
 
 
 class SlackNotifier:
@@ -132,8 +153,18 @@ class SlackNotifier:
     async def morning_report(self, summary: dict[AssetState, int], records: list[AssetRecord]) -> None:
         try:
             report = build_morning_report(summary, records, output_folder=self._output_folder)
-            blocks = _render_morning_report_blocks(report)
-            await self._send_blocks(blocks, fallback_text=f"Morning report: completed {completed_line(report)}")
+            folder = f" -> `{report.output_folder}`" if report.output_folder else ""
+            # On its own, so that it arrives even if Slack refuses the details.
+            await self._send_blocks(
+                [
+                    HeaderBlock(text="Morning report"),
+                    _section("", [f"*Completed:* {completed_line(report)}{folder}"]),
+                    _section("*To-do:*", [f"- {t}" for t in report.todo], limit=3000),
+                ],
+                fallback_text=f"Morning report: completed {completed_line(report)}",
+            )
+            if details := _render_details(report):
+                await self._send_blocks(details, fallback_text="Morning report: details")
             await self._maybe_attach_contact_sheet(report)
         except Exception:
             log.exception("slack_morning_report_failed")
@@ -148,16 +179,10 @@ class SlackNotifier:
 
     async def _send_coalesced_alert(self, title: str, details: list[str]) -> None:
         n = len(details)
-        header = title if n == 1 else f"{title} ({n}x)"
-        if n == 1:
-            body = mrkdwn_escape(details[0])
-        else:
-            shown = details[:_MAX_LISTED]
-            body = "\n".join(f"- {mrkdwn_escape(d)}" for d in shown)
-            if n > len(shown):
-                body += f"\n... and {n - len(shown)} more"
+        header = _cut(title, 140) + (f" ({n}x)" if n > 1 else "")  # Slack's limit is 150
+        lines = details if n == 1 else [f"- {d}" for d in details]
         # HeaderBlock is plain_text, not mrkdwn, so the title needs no escaping.
-        blocks = [HeaderBlock(text=header[:150]), SectionBlock(text=MarkdownTextObject(text=body))]
+        blocks = [HeaderBlock(text=header), _section("", lines, limit=3000)]
         await self._send_blocks(blocks, fallback_text=header)
 
     # ------------------------------------------------------------ contact sheet
@@ -169,12 +194,15 @@ class SlackNotifier:
         paths = [Path(self._output_folder or ".") / p for p in flagged_frame_paths(report)]
         if not paths:
             return
+        comment = "Contact sheet of flagged frames for review."
+        if len(paths) > _MAX_SHEET_IMAGES:
+            comment += f" Only the first {_MAX_SHEET_IMAGES} of {len(paths)}."
+            paths = paths[:_MAX_SHEET_IMAGES]
         try:
             image_bytes, missing = self._contact_sheet_builder(paths)
         except Exception:
             log.exception("slack_contact_sheet_build_failed")
             return
-        comment = "Contact sheet of flagged frames for review."
         if missing:
             comment += f" {missing} of {len(paths)} image(s) could not be opened."
         if not image_bytes:
@@ -203,7 +231,9 @@ class SlackNotifier:
                     self._client.chat_postMessage, channel=self._channel, text=fallback_text, blocks=payload
                 )
             elif self._webhook is not None:
-                await asyncio.to_thread(self._webhook.send, text=fallback_text, blocks=payload)
+                response = await asyncio.to_thread(self._webhook.send, text=fallback_text, blocks=payload)
+                if response.status_code != 200:  # unlike the bot client, this one never raises
+                    raise RuntimeError(f"webhook answered {response.status_code}: {response.body}")
             else:
                 # Neither a bot token nor a webhook is configured -- degrade to
                 # a log line rather than silently dropping the notification.
@@ -215,100 +245,37 @@ class SlackNotifier:
 # --------------------------------------------------------------------- render
 
 
-def _render_morning_report_blocks(report: MorningReport) -> list[Block]:
-    blocks: list[Block] = [HeaderBlock(text="Morning report")]
-
-    folder_line = f" -> `{mrkdwn_escape(report.output_folder)}`" if report.output_folder else ""
-    blocks.append(SectionBlock(text=MarkdownTextObject(text=f"*Completed:* {completed_line(report)}{folder_line}")))
-
-    if report.awaiting_approval:
-        lines = "\n".join(
-            f"- `{mrkdwn_escape(r.asset.id)}`: {mrkdwn_escape(approval_reason(r))}"
-            for r in report.awaiting_approval[:_MAX_LISTED]
-        )[:2900]  # Slack refuses a section over 3000 characters
-        blocks += [
-            DividerBlock(),
-            SectionBlock(
-                text=MarkdownTextObject(text=f"*Awaiting approval ({len(report.awaiting_approval)}):*\n{lines}")
-            ),
-        ]
-
-    if report.skipped_for_review:
-        lines = "\n".join(
-            f"- `{mrkdwn_escape(r.asset.id)}`: {mrkdwn_escape(skip_reason(r))}"
-            for r in report.skipped_for_review[:_MAX_LISTED]
-        )
-        blocks += [
-            DividerBlock(),
-            SectionBlock(
-                text=MarkdownTextObject(text=f"*Skipped for review ({len(report.skipped_for_review)}):*\n{lines}")
-            ),
-        ]
-
-    if report.judge_unavailable:
-        # Its own section, never merged into "skipped for review": this means
-        # the judge infrastructure broke, not that the asset failed the rubric.
-        lines = "\n".join(
-            f"- `{mrkdwn_escape(r.asset.id)}`: {mrkdwn_escape(error_reason(r))}"
-            for r in report.judge_unavailable[:_MAX_LISTED]
-        )
-        blocks += [
-            DividerBlock(),
-            SectionBlock(
-                text=MarkdownTextObject(
-                    text=(
-                        f":warning: *Judge unavailable ({len(report.judge_unavailable)})* "
-                        f"-- infra issue, not a quality failure:\n{lines}"
-                    )
-                )
-            ),
-        ]
-
-    if report.permanent_errors:
-        lines = "\n".join(
-            f"- `{mrkdwn_escape(r.asset.id)}`: {mrkdwn_escape(error_reason(r))}"
-            for r in report.permanent_errors[:_MAX_LISTED]
-        )
-        blocks += [
-            DividerBlock(),
-            SectionBlock(
-                text=MarkdownTextObject(text=f"*Permanent errors ({len(report.permanent_errors)}):*\n{lines}")
-            ),
-        ]
-
+def _render_details(report: MorningReport) -> list[Block]:
+    blocks: list[Block] = []
+    for title, records, reason in (
+        ("*Awaiting approval ({}):*", report.awaiting_approval, approval_reason),
+        ("*Skipped for review ({}):*", report.skipped_for_review, skip_reason),
+        # Never merged into "skipped for review": the judge infrastructure broke,
+        # the asset did not fail the rubric.
+        (":warning: *Judge unavailable ({})* -- infra issue, not a quality failure:", report.judge_unavailable, error_reason),
+        ("*Permanent errors ({}):*", report.permanent_errors, error_reason),
+    ):
+        if records:
+            lines = [f"- `{r.asset.id}`: {reason(r)}" for r in records]
+            blocks += [_section(title.format(len(records)), lines), DividerBlock()]
     if report.failure_rate:
-        blocks += [
-            DividerBlock(),
-            SectionBlock(
-                text=MarkdownTextObject(
-                    text="*Failure rate (attempts vs. successes):*\n```\n"
-                    + _render_failure_rate_table(report.failure_rate)
-                    + "\n```"
-                )
-            ),
-        ]
-
-    blocks += [
-        DividerBlock(),
-        SectionBlock(text=MarkdownTextObject(text="*To-do:*\n" + "\n".join(f"- {t}" for t in report.todo))),
-    ]
+        blocks.append(
+            _section("*Failure rate (attempts vs. successes):*", _failure_rate_lines(report.failure_rate), code=True)
+        )
     return blocks
 
 
-def _render_failure_rate_table(rows: list[FailureRateRow]) -> str:
+def _failure_rate_lines(rows: list[FailureRateRow]) -> list[str]:
     # A plain monospace table in a text block, not slack_sdk's TableBlock:
     # table blocks aren't reliably supported across all workspaces/scopes yet,
     # and this renders identically everywhere chat.postMessage works.
     header = f"{'workflow':<24} {'attempts':>8} {'successes':>10} {'fail %':>7}"
     lines = [header, "-" * len(header)]
     for row in rows:
-        # Escaped even inside the code fence: Slack still resolves `<...|...>`
-        # there on some clients, and `label` is a manifest-supplied path.
-        label = mrkdwn_escape(row.label[:24])
         lines.append(
-            f"{label:<24} {row.attempts:>8} {row.successes:>10} {row.failure_rate * 100:>6.1f}%"
+            f"{row.label[:24]:<24} {row.attempts:>8} {row.successes:>10} {row.failure_rate * 100:>6.1f}%"
         )
-    return "\n".join(lines)
+    return lines
 
 
 def _default_contact_sheet(paths: list[Path], *, tile: int = 256, columns: int = 4) -> tuple[bytes | None, int]:
