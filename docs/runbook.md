@@ -422,20 +422,28 @@ an honest, checkable state rather than a guessed-at "should be fine."
 
 ## 9. How many images fit in one night?
 
-One ComfyUI runs one job at a time, so only GPU seconds per image matter;
-raising `concurrency` does not help. A 10-hour night (`max_wall_clock_s:
-36000`) at about 1.2 generations per image, because some are made again, fits:
+One ComfyUI runs one job at a time, so what counts is the GPU seconds per
+generation (one ComfyUI job) and how many generations each finished image needs.
+A 10-hour night (`max_wall_clock_s: 36000`) fits at most this many images, if each
+needs 1.2 generations on average because some are made again:
 
-| GPU seconds per image | Images per night |
+| GPU seconds per generation | Images per night, at most |
 |---|---|
 | 5 | 6,000 |
 | 10 | 3,000 |
 | 30 | 1,000 |
 | 60 | 500 |
 
-This is arithmetic, not a measurement. Before promising a batch size, run about
-200 images of the real workflow on the real GPU, then ask `comfyctl plan` about
-the full manifest: it uses the times and the retry rate that run recorded.
+This is arithmetic, not a measurement: the 1.2 is a guess, and the table assumes
+the GPU never waits. Judging has to keep up for that. With `concurrency: 1` the GPU
+waits for every verdict; raise it until the GPU stays busy, more than that doesn't
+help.
+
+Before promising a batch size, run about 200 images of the real workflow on the
+real GPU, then ask `comfyctl plan` about the full manifest: it uses the times and
+the retry rate that run recorded. The plan can still be too hopeful: for single
+images its retry rate counts only those made again after the judge rejected them,
+not jobs repeated after an error or a crash. If the run had errors, leave extra room.
 
 If an image takes much longer here than in ComfyUI by hand, look for the
 workflow loading its models again for every job in the ComfyUI log:

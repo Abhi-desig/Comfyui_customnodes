@@ -135,14 +135,16 @@ comfyctl plan --config /etc/comfy-controller/controller.yaml manifest.yaml \
 ```
 
 It estimates wall-clock time, judge spend, and GPU cost from the batch's own
-`run_log` history (p50 *and* p90 GPU seconds per job and the observed QC-retry
-rate), then prints a verdict against `--deadline HH:MM` (or `--hours N`):
+`run_log` history (p50 *and* p90 GPU seconds per job, and how often the judge had
+images made again), then prints a verdict against `--deadline HH:MM` (or `--hours N`):
 **fits comfortably**, **tight** (the p50 estimate clears it, the p90 tail
 doesn't), or **will not finish**. Wall time is the serial sum of GPU times:
-one ComfyUI runs one job at a time, so `concurrency` does not shorten it.
+one ComfyUI runs one job at a time, so `concurrency` does not shorten that sum.
 Judging time is not included. It normally overlaps the next job's generation,
 but with `concurrency: 1` the GPU waits for each verdict, so the run takes
-longer than the estimate and a "fits" can be wrong.
+longer than the estimate and a "fits" can be wrong. For single images, jobs repeated
+after an error or a crash are not in the retry rate either, so after a run with many
+errors the plan is too hopeful.
 Judge spend uses assumed per-call token counts (`plan` never calls the API).
 
 A workflow with no track record yet has no duration to measure, so `plan`
