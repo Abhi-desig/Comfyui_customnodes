@@ -518,14 +518,17 @@ class SQLiteStore:
         disk is the final one. Verdict and output paths stay as they are.
 
         Only rows the judge looked at: a recorded error means the output is
-        missing, unreadable, partial or was never judged.
+        missing, unreadable, partial or was never judged. The exception is
+        RepeatedCheckFailure, the runner's reason for parking a judged image.
         """
         await asyncio.to_thread(
             self._review_sync,
             asset_id,
             """UPDATE assets SET state='saved'
                WHERE id=? AND state IN ('parked_approval', 'skipped_review')
-                 AND last_error_json IS NULL AND output_paths_json != '[]'""",
+                 AND output_paths_json != '[]'
+                 AND (last_error_json IS NULL
+                      OR json_extract(last_error_json, '$.exception_type') = 'RepeatedCheckFailure')""",
             "accepted_by_reviewer",
             "accept needs parked_approval or skipped_review, with a finished image and no error",
         )

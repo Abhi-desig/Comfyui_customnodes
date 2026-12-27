@@ -787,6 +787,8 @@ async def test_same_check_failing_twice_parks_the_asset(tmp_path, kind, generati
         assert rec.last_verdict.failed_checks == ["anatomy_correct"]
         assert len(rec.output_paths) == (1 if kind is AssetKind.SINGLE else 2)
         assert comfy._n == generations
+        await store.accept("a0")  # a person may still overrule the judge
+        assert read_all_records(store)[0].state is AssetState.SAVED
     finally:
         await store.close()
 
