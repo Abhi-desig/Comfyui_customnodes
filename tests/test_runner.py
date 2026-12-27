@@ -398,11 +398,13 @@ class _ScriptedComfy:
     def __init__(self, decide: Callable[[str, dict[str, Any]], JobOutcome]) -> None:
         self._decide = decide
         self._n = 0
+        self.graphs: list[dict[str, Any]] = []
         self._pending: dict[str, dict[str, Any]] = {}
 
     async def submit(self, graph: dict[str, Any], job_key: str, front: bool = False) -> str:
         self._n += 1
         prompt_id = f"p{self._n}"
+        self.graphs.append(graph)
         self._pending[prompt_id] = graph
         return prompt_id
 
@@ -501,6 +503,104 @@ async def test_stop_during_a_frame_retry_delay_hands_the_claim_back_at_once(tmp_
         assert await asyncio.wait_for(runner.run([asset]), timeout=5.0) is False
         assert read_all_records(store)[0].state is AssetState.RETRY_WAIT
         assert comfy._n == 1
+    finally:
+        await store.close()
+
+
+def _saves_all(prompt_id: str, _graph: dict[str, Any]) -> JobOutcome:
+    return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=[f"{prompt_id}.png"])
+
+
+def _sampler(graph: dict[str, Any]) -> dict[str, Any]:
+    return graph["1"]["inputs"]
+
+
+async def test_failed_frame_is_regenerated_with_its_fix_and_a_new_repeatable_seed(tmp_path):
+    """H12: a failed frame was resubmitted with the same seed, graph and no
+    fix, so ComfyUI returned the image that had just failed."""
+    async def run_once(name: str) -> list[dict[str, Any]]:
+        judge = FakeJudge()
+        judge.queue_pass()  # frame 0
+        judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="adjust_steps", delta=5))  # frame 1
+        judge.queue_fail(name="matches_brief", fix=FixProposal(action="none"))  # its first repair
+        comfy = _ScriptedComfy(_saves_all)
+        runner, store = _make_runner(comfy, judge, tmp_path / name, concurrency=1)
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), seed=7, frame_count=2)
+        try:
+            await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+            assert read_all_records(store)[0].state is AssetState.SAVED
+        finally:
+            await store.close()
+        return [_sampler(g) for g in comfy.graphs]
+
+    first = await run_once("a.db")
+    assert [g["seed"] for g in first[:2]] == [7, 8]
+    assert len({g["seed"] for g in first}) == 4  # both repairs got a new seed, "none" fix included
+    assert [g["steps"] for g in first] == [20, 20, 25, 20]
+    assert await run_once("b.db") == first
+
+
+async def test_a_fix_that_changes_nothing_reseeds_instead_of_remaking_the_image(tmp_path):
+    """H12, single images: the same steps fix twice, or a slot with no node,
+    left the graph exactly as the one just rejected."""
+    judge = FakeJudge()
+    judge.queue_fail(name="c1", fix=FixProposal(action="adjust_steps", delta=5))
+    judge.queue_fail(name="c2", fix=FixProposal(action="adjust_steps", delta=5))
+    judge.queue_fail(name="c3", fix=FixProposal(action="rewrite_slot", slot="unmapped", text="soft light"))
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        await asyncio.wait_for(runner.run([Asset(id="a0", workflow=_workflow_json(tmp_path), seed=7)]), timeout=10.0)
+        sent = [(g["seed"], g["steps"]) for g in map(_sampler, comfy.graphs)]
+        assert sent[:2] == [(7, 20), (7, 25)]  # a fix that does something keeps the composition
+        assert len(set(sent)) == 4
+    finally:
+        await store.close()
+
+
+async def test_requeued_asset_carries_on_from_its_last_fix(tmp_path):
+    """H12, single images: an execution failure or a stop during a repair
+    forgot the fix, so the next claim remade the image already rejected."""
+    class _StopsOnRepair(_ScriptedComfy):
+        async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+            if prompt_id == "p2":
+                runner.request_stop()
+                await asyncio.sleep(timeout)
+            return await super().await_outcome(prompt_id, timeout)
+
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="adjust_steps", delta=5))
+    comfy = _StopsOnRepair(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        asset = Asset(id="a0", workflow=_workflow_json(tmp_path), seed=7)
+        assert await asyncio.wait_for(runner.run([asset]), timeout=10.0) is False
+        assert await asyncio.wait_for(runner.run(), timeout=10.0) is True
+        assert [_sampler(g)["steps"] for g in comfy.graphs] == [20, 25, 25]
+        assert read_all_records(store)[0].state is AssetState.SAVED
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(("action", "state"), [("none", AssetState.PARKED_APPROVAL), ("reseed", AssetState.SAVED)])
+async def test_reconciled_image_that_fails_qc_is_parked_or_fixed_never_remade(tmp_path, action, state):
+    """H12, single images: a crash-recovered image that failed QC was requeued
+    with no fix, i.e. generated again exactly as it was."""
+    class _Remembers(_ScriptedComfy):
+        async def history(self, prompt_id: str):
+            return {"status": {"status_str": "success"}, "outputs": {"9": {"images": [{"filename": "x.png"}]}}}
+
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action=action))
+    comfy = _Remembers(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        await store.load_batch([Asset(id="a0", workflow=_workflow_json(tmp_path), seed=7)])
+        await store.claim_next(job_key_fn=runner._job_key_fn)
+        await store.record_submission("a0", "before-the-crash")
+        await asyncio.wait_for(runner.run(), timeout=10.0)
+        assert read_all_records(store)[0].state is state
+        assert all(_sampler(g)["seed"] != 7 for g in comfy.graphs)
     finally:
         await store.close()
 

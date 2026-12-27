@@ -63,6 +63,9 @@ _KSAMPLER_CLASS_TYPE = "KSampler"
 # thousand-step sample.
 _MAX_SAMPLER_STEPS = 150
 
+# Larger than any frame_count, so frame i's retry seed is never another frame's first seed.
+_FRAME_RESEED_STEP = 1_000_003
+
 # `rewrite_slot` free text: the only judge output that reaches a generation
 # prompt at all. models.py calls it "a fixed template" and rubric.yaml calls
 # the slot allowlist "the prompt-injection envelope", so the text must be a
@@ -220,9 +223,9 @@ def _apply_qc_fix(
     *,
     asset: Asset,
     seed: int | None,
-    rng: random.Random,
-) -> tuple[dict[str, Any], int | None]:
+) -> dict[str, Any]:
     """Apply a judge's (already clamped/validated) `FixProposal` to a graph.
+    A `reseed` is the caller's job: it owns `seed`.
 
     `patch_graph` (comfy_http.py, frozen) only understands seed/prompt_text/
     filename_prefix -- it has no notion of steps/strength/named prompt slots.
@@ -232,8 +235,7 @@ def _apply_qc_fix(
     filename_prefix from the job_key itself.
     """
     prompt_text = asset.inputs.get("prompt") if isinstance(asset.inputs, dict) else None
-    new_seed = rng.getrandbits(32) if fix.action == "reseed" else seed
-    patched = patch_graph(graph, seed=new_seed, prompt_text=prompt_text)
+    patched = patch_graph(graph, seed=seed, prompt_text=prompt_text)
 
     if fix.action in ("adjust_steps", "adjust_strength") and fix.delta is not None:
         node = next(
@@ -271,7 +273,13 @@ def _apply_qc_fix(
                 original = inputs.get("text")
                 inputs["text"] = compose_slot_text(original if isinstance(original, str) else "", addition)
 
-    return patched, new_seed
+    return patched
+
+
+def _needs_a_person(verdict: QCVerdict) -> bool:
+    """Judge couldn't agree with itself, or failed with nothing fixable to
+    try -- either way this needs a human, not a bounded auto-retry."""
+    return "_low_confidence" in verdict.failed_checks or verdict.fix.action == "none"
 
 
 # ------------------------------------------------------------------ the runner
@@ -551,7 +559,7 @@ class BatchRunner:
         asset = record.asset
         partition = asset.workflow
         if not await self._await_breaker(partition):
-            await self._yield_claim_for_halt(asset, "stop requested", where="breaker_wait")
+            await self._yield_claim_for_halt(record, "stop requested", where="breaker_wait")
             return
 
         try:
@@ -561,7 +569,7 @@ class BatchRunner:
             return
 
         seed = asset.seed
-        fix = FixProposal(action="none")
+        patched = _apply_qc_fix(graph, FixProposal(), asset=asset, seed=seed)
         qc_round = 0
 
         while True:
@@ -571,11 +579,20 @@ class BatchRunner:
             # many rounds as the retry policy allows.
             halt = await self._halt_reason()
             if halt is not None:
-                await self._yield_claim_for_halt(asset, halt, where="qc_retry_loop", detail=qc_round)
+                await self._yield_claim_for_halt(record, halt, where="qc_retry_loop", detail=qc_round)
                 return
 
             job_key = record.job_key if qc_round == 0 else f"{record.job_key}_qc{qc_round}"
-            patched, seed = _apply_qc_fix(graph, fix, asset=asset, seed=seed, rng=self._rng)
+            # `last_verdict` rejected the image this one replaces: last round's,
+            # or the one a requeued asset's earlier claim ended on.
+            if record.last_verdict is not None:
+                fix, rejected = record.last_verdict.fix, patched
+                patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
+                if fix.action == "reseed" or patched == rejected:
+                    # A fix that changes nothing (the same one twice, an unmapped
+                    # slot) would remake the rejected image, so reseed instead.
+                    seed = self._rng.getrandbits(32)
+                    patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
 
             t0 = self._clock()
             try:
@@ -590,7 +607,7 @@ class BatchRunner:
                 return
 
             await self.store.record_submission(asset.id, prompt_id)
-            outcome = await self._await_outcome(asset, prompt_id)
+            outcome = await self._await_outcome(record, prompt_id)
             if outcome is None:  # run stopped; claim handed back
                 return
             async with self._stats_lock:
@@ -618,10 +635,7 @@ class BatchRunner:
                 await self._mark_progress_and_check_milestones()
                 return
 
-            if "_low_confidence" in verdict.failed_checks or verdict.fix.action == "none":
-                # Judge couldn't agree with itself, or failed with nothing
-                # fixable to try -- either way this needs a human, not a
-                # bounded auto-retry.
+            if _needs_a_person(verdict):
                 await self.store.transition(
                     asset.id, AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=outcome.output_paths
                 )
@@ -636,10 +650,10 @@ class BatchRunner:
                 await self._mark_progress_and_check_milestones()
                 return
 
-            fix = verdict.fix
+            record.last_verdict = verdict
             qc_round += 1
 
-    async def _await_outcome(self, asset: Asset, prompt_id: str) -> JobOutcome | None:
+    async def _await_outcome(self, record: AssetRecord, prompt_id: str) -> JobOutcome | None:
         """A timeout becomes a TEMPORARY failure, after making sure the job can
         no longer run (interrupted if running, dropped if queued), so a retry
         never runs it twice.
@@ -661,7 +675,7 @@ class BatchRunner:
                 wait.cancel()
         if not wait.done() or wait.cancelled():
             await self._stop_job(prompt_id)
-            await self._yield_claim_for_halt(asset, "stop requested", where="await_outcome", detail=prompt_id)
+            await self._yield_claim_for_halt(record, "stop requested", where="await_outcome", detail=prompt_id)
             return None
         try:
             return wait.result()
@@ -691,7 +705,8 @@ class BatchRunner:
         decision = self.retry_policy.next_action(cls, attempt=max(record.attempt - 1, 0), kind=asset.kind)
         if decision.should_retry:
             await self.store.transition(
-                asset.id, AssetState.RETRY_WAIT, error=error, retry_after_s=decision.delay_s
+                asset.id, AssetState.RETRY_WAIT, error=error, retry_after_s=decision.delay_s,
+                verdict=record.last_verdict,  # so the retry carries on from its fix
             )
             await self._safe_notify(
                 self.notifier.alert, f"{asset.workflow}: {cls.value} failure (retrying)", f"{asset.id}: {error.exception_message}"
@@ -863,7 +878,7 @@ class BatchRunner:
             return
 
         if not await self._await_breaker(partition):
-            await self._yield_claim_for_halt(asset, "stop requested", where="breaker_wait")
+            await self._yield_claim_for_halt(record, "stop requested", where="breaker_wait")
             return
         try:
             graph, _ = self._load_graph(asset.workflow)
@@ -873,22 +888,24 @@ class BatchRunner:
 
         frame_paths: dict[int, str] = {}
         attempt_counts: dict[int, int] = {}  # QC regenerations only: the planner's retry budget
+        frame_fixes: dict[int, FixProposal] = {}  # the judge's latest fix per frame
         submissions: Counter[int] = Counter()  # every submit, so no two share a job_key
 
         async def generate_frame(i: int) -> bool:
             """Returns True on success. False means the sequence is finished
             with for now: parked after a hard execution failure, or handed
             back because the run was stopped."""
-            patched, _ = _apply_qc_fix(
-                graph, FixProposal(action="none"), asset=asset, seed=(asset.seed or 0) + i, rng=self._rng
-            )
+            # Every regeneration gets its own seed, so it can't return the pixels
+            # that just failed; derived, so a rerun after a crash repeats it.
+            seed = (asset.seed or 0) + i + attempt_counts.get(i, 0) * _FRAME_RESEED_STEP
+            patched = _apply_qc_fix(graph, frame_fixes.get(i, FixProposal()), asset=asset, seed=seed)
             exec_failures = 0
             while True:
                 # A manifest row is free to ask for thousands of frames, so the
                 # budget and the stop event are checked before every submit.
                 halt = await self._halt_reason()
                 if halt is not None:
-                    await self._yield_claim_for_halt(asset, halt, where="sequence_frame", detail=i)
+                    await self._yield_claim_for_halt(record, halt, where="sequence_frame", detail=i)
                     return False
 
                 job_key = f"{record.job_key}_f{i}_{submissions[i]}"
@@ -918,7 +935,7 @@ class BatchRunner:
                     )
                 else:
                     await self.store.record_submission(asset.id, prompt_id)
-                    outcome = await self._await_outcome(asset, prompt_id)
+                    outcome = await self._await_outcome(record, prompt_id)
                     if outcome is None:  # run stopped; claim handed back
                         return False
                     # Same checkpoint as _process_single: one frame's submit/poll
@@ -952,6 +969,7 @@ class BatchRunner:
                 return
             if not verdict.passed:
                 failed_frames.add(i)
+                frame_fixes[i] = verdict.fix
 
         if self.frame_consistency is not None and frame_count >= 2:
             failed_frames |= self._check_sequence_consistency(asset, frame_paths, frame_count)
@@ -959,7 +977,7 @@ class BatchRunner:
         while True:
             halt = await self._halt_reason()
             if halt is not None:
-                await self._yield_claim_for_halt(asset, halt, where="sequence_repair_loop")
+                await self._yield_claim_for_halt(record, halt, where="sequence_repair_loop")
                 return
 
             plan = self.seq_planner.plan(frame_count, failed_frames, attempt_counts)
@@ -988,6 +1006,7 @@ class BatchRunner:
                         return
                     if not verdict.passed:
                         newly_failed.add(step.frame_index)
+                        frame_fixes[step.frame_index] = verdict.fix
                     elif self.frame_consistency is not None:
                         # Design doc: "QC the new frame N against both N-1 and
                         # N+1" -- `_judge_or_park` above only re-scores frame N
@@ -1155,6 +1174,10 @@ class BatchRunner:
                 return
             if verdict.passed:
                 await self.store.transition(asset.id, AssetState.SAVED, verdict=verdict, output_paths=found.output_paths)
+            elif _needs_a_person(verdict):
+                await self.store.transition(
+                    asset.id, AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=found.output_paths
+                )
             else:
                 await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=verdict)
         else:
@@ -1387,7 +1410,7 @@ class BatchRunner:
         return await self._budget_exceeded()
 
     async def _yield_claim_for_halt(
-        self, asset: Asset, reason: str, *, where: str, detail: Any = None
+        self, record: AssetRecord, reason: str, *, where: str, detail: Any = None
     ) -> None:
         """Give a claimed, partially-processed asset back as RETRY_WAIT.
 
@@ -1396,12 +1419,13 @@ class BatchRunner:
         immediately claimable by the next run rather than stranded CLAIMED
         for startup reconciliation to puzzle over.
         """
-        log.warning("runner.halted_mid_asset", asset_id=asset.id, reason=reason, where=where, detail=detail)
+        log.warning("runner.halted_mid_asset", asset_id=record.asset.id, reason=reason, where=where, detail=detail)
         with contextlib.suppress(Exception):
             await self.store.transition(
-                asset.id,
+                record.asset.id,
                 AssetState.RETRY_WAIT,
                 retry_after_s=0.0,
+                verdict=record.last_verdict,
                 error=ExecutionError(
                     prompt_id="",
                     exception_type="BatchHalted",
