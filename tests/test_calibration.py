@@ -189,7 +189,9 @@ def test_unanswered_images_block_approval(tmp_path: Path, capsys: pytest.Capture
     assert s.run(FakeClient(s.truth, blind=blind, refuse_after={short: 55 * 3 - 1}), "--yes") == 1
 
     assert s.out.read_text() == "model: from an earlier run\n"
-    assert f"{short} did not answer for 1 images: 54.png" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"{short}: 54 of 55 images answered" in out
+    assert f"{short} did not answer for 1 images: 54.png" in out
 
 
 def test_unanswered_images_of_a_dearer_model_do_not_matter(tmp_path: Path) -> None:
@@ -198,6 +200,37 @@ def test_unanswered_images_of_a_dearer_model_do_not_matter(tmp_path: Path) -> No
     assert s.run(FakeClient(s.truth, refuse_after={DEAR: 10}), "--yes") == 0
 
     assert yaml.safe_load(s.out.read_text())["model"] == CHEAP
+
+
+@pytest.mark.parametrize(("split", "chosen"), [([True, False, False], CHEAP), ([False, True, True], DEAR)])
+def test_majority_of_a_split_vote_counts(tmp_path: Path, split: list[bool], chosen: str) -> None:
+    s = Setup(tmp_path)
+
+    assert s.run(FakeClient(s.truth, split={CHEAP: split}), "--yes") == 0
+
+    assert yaml.safe_load(s.out.read_text())["model"] == chosen
+
+
+def test_order_of_models_does_not_matter(tmp_path: Path) -> None:
+    s = Setup(tmp_path)
+
+    assert s.run(FakeClient(s.truth), "--yes", "--models", DEAR, CHEAP) == 0
+
+    assert yaml.safe_load(s.out.read_text())["model"] == CHEAP
+
+
+def test_image_the_pre_check_rejects_is_left_out(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s = Setup(tmp_path)
+    Image.new("RGB", (32, 32)).save(tmp_path / "black.png")
+    with s.labels.open("a") as f:
+        f.write("black.png,a student in a room,fail,fail\n")
+    client = FakeClient(s.truth)
+
+    assert s.run(client, "--yes") == 0
+
+    assert client.calls.total() == 330
+    assert yaml.safe_load(s.out.read_text())["images"] == 55
+    assert "1 images left out" in (out := capsys.readouterr().out) and "black.png" in out
 
 
 def test_too_few_failures_is_unknown_not_a_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
