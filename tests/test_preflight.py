@@ -18,6 +18,7 @@ import yaml
 from aiohttp import web
 
 from comfy_controller import preflight
+from comfy_controller.config import AppConfig
 from comfy_controller.testing.fake_comfy import FakeComfy, FakeComfyState, Fault
 from comfy_controller.testing.fake_judge import FakeJudge
 
@@ -40,7 +41,7 @@ def _workflow(tmp_path: Path, name: str = "wf.json", **extra_node_kwargs: Any) -
 
 def _manifest(tmp_path: Path, wf: Path, name: str = "m.yaml") -> Path:
     manifest = tmp_path / name
-    manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(wf)}]))
+    manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(wf), "inputs": {"brief": "a desk"}}]))
     return manifest
 
 
@@ -493,6 +494,17 @@ async def test_run_fails_on_a_missing_rubric_even_with_quick(tmp_path, monkeypat
     assert await preflight.run(str(cfg_path), quick=True, out=out) == 1
     assert "[FAIL]  judge" in out.getvalue()
     assert "missing.yaml" in out.getvalue()
+
+
+def test_rows_without_a_brief_are_counted_before_the_night(tmp_path):
+    wf = _workflow(tmp_path)
+    manifest = _write_yaml(tmp_path / "m.yaml", [
+        {"id": "with", "workflow": str(wf), "inputs": {"prompt": "a desk"}}, {"id": "without", "workflow": str(wf)},
+    ])
+    results = []
+    preflight._load_workflows(str(manifest), AppConfig(), results)
+    assert [(r.name, r.status) for r in results] == [("manifest_brief", preflight.Status.WARN)]
+    assert "1 of 2" in results[0].detail and "'without'" in results[0].detail
 
 
 async def test_run_quick_end_to_end_full_pipeline(tmp_path, monkeypatch):

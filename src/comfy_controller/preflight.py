@@ -367,6 +367,13 @@ def _load_workflows(manifest_path: str, cfg: AppConfig, results: list[PreflightR
     except ManifestError as exc:
         results.append(PreflightResult("manifest", Status.FAIL, str(exc), "fix --manifest and re-run."))
         return []
+    if no_brief := [a.id for a in assets if not (a.inputs.get("brief") or a.inputs.get("prompt"))]:
+        results.append(PreflightResult(
+            "manifest_brief", Status.WARN,
+            f"{len(no_brief)} of {len(assets)} row(s) have no inputs.brief or inputs.prompt, e.g. {no_brief[0]!r}: "
+            "the judge can't compare those images with anything, so they will be parked for a person",
+            "add inputs.brief to those rows.",
+        ))
     workflows = []
     for wf in dict.fromkeys(a.workflow for a in assets):
         try:
