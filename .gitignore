@@ -15,3 +15,6 @@ build/
 outputs/
 logs/
 .env
+
+# answers bought by calibration, saved next to the labels CSV
+*.votes.jsonl

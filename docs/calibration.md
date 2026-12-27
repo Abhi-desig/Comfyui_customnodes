@@ -120,6 +120,42 @@ also happens when the new CSV simply has too few images, so don't use `--yes`
 with a small trial CSV. To get the file back, run again with the full CSV;
 its answers are saved, so that is free.
 
+## 5. After a model is approved
+
+The next run uses the file by itself, as long as it approves a model that is
+cheaper than the rubric's `model`. The log then says `judge.two_tiers` at the
+start. For each image:
+
+1. The cheaper model answers every check, three times as usual.
+2. If all its answers on the required checks are "pass", the image passes.
+3. If any answer is "fail", the rubric's `model` answers those checks again,
+   also three times, and its answer decides. So the cheaper model can't reject
+   an image by itself.
+4. If the cheaper model gives no usable answer, the rubric's `model` judges the
+   whole image, as it does without calibration.
+
+**The 5% spot check.** The rubric's `model` also judges 5% of the images the
+cheaper model passed. Which ones depends only on the asset's id, so a repeated
+run checks the same ones. When both pass the image, the log says
+`judge.spot_check_agreed`. When they don't, it says
+`judge.spot_check_disagreed` and the image is parked for a person.
+
+**What to do about a disagreement:** look at the parked image.
+
+- The image is fine: accept it. The cheaper model was right.
+- The image is bad: the cheaper model missed it, and has probably passed
+  others like it that weren't checked. One now and then is expected, because
+  calibration allows some misses. If the bad ones come to more than the miss
+  rate you accepted, or they are all the same kind of mistake, add those
+  images to your CSV with the right labels and calibrate again.
+
+**To switch it off,** delete `config/judge_calibration.yaml`. The rubric's
+`model` then judges everything, from the next run on.
+
+If the file can't be used, the log says `judge.calibration_ignored` with the
+reason, and the rubric's `model` judges everything. The usual reason is that
+the rubric has changed since: calibrate again.
+
 ## The result file
 
 ```yaml
