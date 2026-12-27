@@ -1,8 +1,8 @@
 """Deterministic, free pre-checks that run before the paid VLM judge call.
 
 numpy + Pillow only — no network, no model, no API key. An objective failure
-here (blur, blown-out exposure, wrong aspect ratio, an off-brand colour wash,
-a subject that runs off the frame) short-circuits the whole judge call: an
+here (blur, blown-out exposure, wrong aspect ratio, an off-brand colour
+wash) short-circuits the whole judge call: an
 asset that fails on simple physics never costs a Claude request.
 
 These are intentionally crude heuristics, not ML models — that's the point.
@@ -34,8 +34,6 @@ class PrefilterConfig:
     aspect_ratio_max: float = 2.6
     brand_palette_rgb: tuple[tuple[int, int, int], ...] = ()
     max_palette_distance: float = 140.0
-    edge_margin_fraction: float = 0.02
-    edge_density_threshold: float = 0.35
     # Only used by rubric checks marked `decided_by: code`.
     max_palette_delta_e: float = 30.0
     max_clipped_fraction: float = 0.2
@@ -52,8 +50,6 @@ class PrefilterConfig:
             aspect_ratio_max=float(raw.get("aspect_ratio_max", 2.6)),
             brand_palette_rgb=palette,
             max_palette_distance=float(raw.get("max_palette_distance", 140.0)),
-            edge_margin_fraction=float(raw.get("edge_margin_fraction", 0.02)),
-            edge_density_threshold=float(raw.get("edge_density_threshold", 0.35)),
             max_palette_delta_e=float(raw.get("max_palette_delta_e", 30.0)),
             max_clipped_fraction=float(raw.get("max_clipped_fraction", 0.2)),
         )
@@ -109,40 +105,6 @@ def palette_distance(color: tuple[int, int, int], palette: tuple[tuple[int, int,
     return float(min(np.linalg.norm(c - np.array(p, dtype=np.float64)) for p in palette))
 
 
-def subject_touches_edge(image: Image.Image, *, margin_fraction: float, density_threshold: float) -> bool:
-    """Crude crop/cutoff detector.
-
-    Estimates the background colour from the four corners, then flags images
-    where pixels that sharply differ from that background crowd the border
-    band — that reads as a subject running off the edge of the frame rather
-    than being deliberately composed inset from it.
-    """
-    arr = np.asarray(image.convert("RGB"), dtype=np.float64)
-    h, w, _ = arr.shape
-    corner = max(1, min(h, w) // 20)
-    corners = np.concatenate(
-        [
-            arr[:corner, :corner].reshape(-1, 3),
-            arr[:corner, -corner:].reshape(-1, 3),
-            arr[-corner:, :corner].reshape(-1, 3),
-            arr[-corner:, -corner:].reshape(-1, 3),
-        ]
-    )
-    background = corners.mean(axis=0)
-    diff = np.linalg.norm(arr - background, axis=2)
-    fg_mask = diff > 40.0  # empirically "clearly not background"
-
-    margin = max(1, int(round(min(h, w) * margin_fraction)))
-    border = np.zeros_like(fg_mask, dtype=bool)
-    border[:margin, :] = True
-    border[-margin:, :] = True
-    border[:, :margin] = True
-    border[:, -margin:] = True
-
-    border_fg_fraction = float(fg_mask[border].mean()) if border.any() else 0.0
-    return border_fg_fraction > density_threshold
-
-
 # ------------------------------------------------------------------- checks
 
 
@@ -159,7 +121,6 @@ def evaluate(image_paths: list[Path], config: PrefilterConfig) -> list[CheckResu
         "prefilter_exposure": [],
         "prefilter_aspect_ratio": [],
         "prefilter_palette": [],
-        "prefilter_framing": [],
     }
 
     for path in image_paths:
@@ -194,15 +155,6 @@ def evaluate(image_paths: list[Path], config: PrefilterConfig) -> list[CheckResu
                         f"{path.name}: dominant colour {dom} is {dist:.0f} from the brand "
                         f"palette (max {config.max_palette_distance})"
                     )
-
-            if subject_touches_edge(
-                img,
-                margin_fraction=config.edge_margin_fraction,
-                density_threshold=config.edge_density_threshold,
-            ):
-                failures["prefilter_framing"].append(
-                    f"{path.name}: subject mass crowds the frame border — likely cropped/cut off"
-                )
 
     return [
         CheckResult(name=name, evidence="; ".join(msgs), passed=False)

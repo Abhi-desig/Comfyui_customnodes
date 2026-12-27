@@ -31,7 +31,7 @@ RUBRIC = {
         {"name": "anatomy_correct", "question": "Is the anatomy right?"},
         {"name": "appeal", "question": "Is it appealing?", "required": False},
     ],
-    "prefilter": {"max_palette_distance": 0, "edge_density_threshold": 1.0},
+    "prefilter": {"max_palette_distance": 0},
     "pricing": {
         DEAR: {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
         CHEAP: {"input_per_mtok": 2.0, "output_per_mtok": 10.0},

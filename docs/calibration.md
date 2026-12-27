@@ -21,8 +21,8 @@ a slightly wrong hand, one garbled word on a sign, a colour that is almost
 on-brand.
 
 Use images the free pre-check lets through. It rejects images that are very
-blurry, very dark or very bright, far from the brand colours, cropped at the
-edge, or an unusual shape. Those never reach a model, so they are left out of
+blurry, very dark or very bright, far from the brand colours, or an unusual
+shape. Those never reach a model, so they are left out of
 the count and the command lists them. This can leave too few failures for
 `brand_palette_match` in particular: look for ones that are only slightly
 off-palette. The cost-only command warns you when a check is short.

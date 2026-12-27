@@ -223,8 +223,6 @@ prefilter:
     - [92, 107, 192]
     - [255, 255, 255]
   max_palette_distance: 140.0         # euclidean RGB distance; 0 disables the check
-  edge_margin_fraction: 0.02          # border band width, as a fraction of min(w, h)
-  edge_density_threshold: 0.35        # fraction of that band that must read as "not background"
   # Limits for checks marked `decided_by: code`; unused while there are none.
   max_palette_delta_e: 30.0           # CIEDE2000; for scale, a beige room is about 31 from the palette above
   max_clipped_fraction: 0.2           # share of pixels blown out (250+) or crushed (5 or less)

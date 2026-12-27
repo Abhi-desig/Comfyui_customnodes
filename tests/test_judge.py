@@ -51,7 +51,7 @@ from comfy_controller.adapters.claude_judge import (
     _is_spot_checked,
     build_client,
 )
-from comfy_controller.adapters.prefilter import PrefilterConfig
+from comfy_controller.adapters.prefilter import PrefilterConfig, evaluate
 from comfy_controller.config import ConfigError
 from comfy_controller.models import Asset, CheckResult, FixProposal, QCVerdict
 from comfy_controller.ports import JudgeUnavailable
@@ -61,8 +61,7 @@ from comfy_controller.ports import JudgeUnavailable
 
 def _make_clean_image(path: Path, size: int = 256) -> None:
     """A synthetic image that clears every prefilter check: textured enough to
-    beat the blur threshold, moderate exposure, square aspect ratio, and
-    shapes safely inset from the border so framing doesn't trip."""
+    beat the blur threshold, moderate exposure, square aspect ratio."""
     rng = np.random.default_rng(0)
     base = np.full((size, size, 3), 130.0)
     noise = rng.normal(0, 12, size=(size, size, 3))
@@ -454,6 +453,18 @@ async def test_prefilter_rejection_skips_the_api_entirely(asset: Asset, tmp_path
     assert client.messages.call_count == 0
     assert any(name.startswith("prefilter_") for name in verdict.failed_checks)
     assert "not called" in verdict.critique
+
+
+def test_prefilter_lets_a_full_frame_scene_through(tmp_path: Path) -> None:
+    """Sky over ground fills the frame, so its border differs from its corners. That is not
+    a cropped subject; whether something is cut off is Claude's question (`subject_present`)."""
+    pixels = np.empty((256, 256, 3))
+    pixels[:140], pixels[140:] = (150, 190, 235), (90, 120, 60)
+    pixels += np.random.default_rng(0).normal(0, 6, pixels.shape)
+    path = tmp_path / "landscape.png"
+    Image.fromarray(pixels.clip(0, 255).astype(np.uint8)).save(path)
+
+    assert evaluate([path], PrefilterConfig()) == []
 
 
 # ------------------------------------------------------ checks decided by code
