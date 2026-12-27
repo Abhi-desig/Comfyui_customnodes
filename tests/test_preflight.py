@@ -315,7 +315,7 @@ def test_rows_whose_prompt_has_nowhere_to_go_fail(tmp_path):
     assert [(r.name, r.status) for r in results] == [("manifest_prompt", preflight.Status.FAIL)]
     assert "unclear.json" in results[0].detail
     assert "titled.json" not in results[0].detail and "brief.json" not in results[0].detail
-    assert 'title that node "prompt"' in results[0].remediation
+    assert 'title every node that takes the prompt "prompt"' in results[0].remediation
 
 
 def test_check_disk_space_pass_with_low_threshold(tmp_path):

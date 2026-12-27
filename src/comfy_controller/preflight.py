@@ -400,8 +400,9 @@ def _load_workflows(manifest_path: str, cfg: AppConfig, results: list[PreflightR
             "manifest_prompt", Status.FAIL,
             f"rows set inputs.prompt, but it is not certain which text node takes it in {', '.join(unclear)}: "
             "every row would make the workflow's own text",
-            'in ComfyUI, title that node "prompt" (a core text encoder, or a core Text node feeding a custom one) and '
-            "export the API file again. If the workflow's own text is what you want, use inputs.brief instead.",
+            'in ComfyUI, title every node that takes the prompt "prompt" (core text encoders, or a core Text node feeding '
+            "a custom one), a refiner's or second pass's too but never the negative, and export the API file again. "
+            "If the workflow's own text is what you want, use inputs.brief instead.",
         ))
     return workflows
 

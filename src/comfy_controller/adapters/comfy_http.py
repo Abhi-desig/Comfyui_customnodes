@@ -114,7 +114,7 @@ def _upstream(
     return seen
 
 
-def _used_nodes(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def used_nodes(graph: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """The nodes that lead to a saved image, in file order: a leftover sampler
     never runs. Only ComfyUI knows which custom nodes are outputs, so: every
     class named "...Save...", or without one, whatever nothing else uses."""
@@ -141,7 +141,7 @@ def seed_inputs(graph: dict[str, Any]) -> list[tuple[str, str]]:
 
     shortcut: custom samplers are not known here; add them to `_SEED_INPUTS`
     once a real workflow needs one."""
-    seeded = [(i, n) for i, n in _used_nodes(graph).items() if n["class_type"] in _SEED_INPUTS]
+    seeded = [(i, n) for i, n in used_nodes(graph).items() if n["class_type"] in _SEED_INPUTS]
     seeded.sort(key=lambda item: (item[1].get("inputs") or {}).get("add_noise") in ("disable", False))
     return [(i, _SEED_INPUTS[n["class_type"]]) for i, n in seeded]
 
@@ -162,7 +162,7 @@ def _conditioning_sources(node: dict[str, Any]) -> list[str]:
     links = _links(node)
     if "positive" in links:  # a node carrying both sides (ControlNet, CFGGuider): stay on this one
         return [links["positive"]]
-    return [i for name, i in links.items() if not name.lower().startswith("neg")]
+    return [i for name, i in links.items() if "neg" not in name.lower()]
 
 
 def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
@@ -170,13 +170,15 @@ def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
     certain: then nothing may be overwritten, since the wrong node could be the
     negative prompt.
 
-    A node the user titled "prompt" wins (ComfyUI's API export keeps titles in
-    `_meta`, and the server ignores them). Otherwise it is the text behind the sampler that starts the image (none of its
-    latent comes from another sampler), plus every later sampler's encoder
-    holding only that text or a part of its inputs, such as an SDXL refiner's.
-    A later pass with its own text, or a blank one, keeps it. Two different texts, combined or in parallel, are not certain.
+    Nodes the user titled "prompt" win, and then only those get it (ComfyUI's API
+    export keeps titles in `_meta`, and the server ignores them). Otherwise it is
+    the text behind the sampler that starts the image (none of its latent comes
+    from another sampler), plus every later sampler's encoder holding only that
+    text or a part of its inputs, such as an SDXL refiner's. A later pass with its
+    own text, or a blank one, keeps it. Two different texts, combined or in
+    parallel, are not certain.
     """
-    used = _used_nodes(graph)
+    used = used_nodes(graph)
     titled = [
         i for i, n in used.items()
         if n["class_type"] in _PROMPT_INPUTS and str((n.get("_meta") or {}).get("title")).strip().lower() == "prompt"

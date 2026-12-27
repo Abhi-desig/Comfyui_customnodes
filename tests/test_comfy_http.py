@@ -172,7 +172,7 @@ _FLUX = {
         ({"r": _node("KSampler", positive=["d", 0], negative=["-", 0], latent_image=["v", 0]), "d": _text("sharp face"),
           "v": _node("VAEEncode", pixels=["w", 0]), "w": _node("VAEDecode", samples=["s", 0]),
           "s": _node("KSampler", positive=["+", 0], negative=["-", 0])}, ["+"]),
-        ({**_FLUX, "g": _node("SomeCustomGuider", pos=["+", 0], neg=["b", 0]), "b": _text("old")}, ["+"]),
+        ({**_FLUX, "g": _node("SomeCustomGuider", pos=["+", 0], base_Negative=["b", 0]), "b": _text("old")}, ["+"]),
         # Not certain, so nothing changes.
         ({"s": _node("KSampler", positive=["c", 0], negative=["-", 0]), "d": _text("studio light"),
           "c": _node("ConditioningCombine", conditioning_1=["+", 0], conditioning_2=["d", 0])}, []),
