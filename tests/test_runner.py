@@ -926,6 +926,69 @@ async def test_a_flux_workflow_gets_a_new_seed_after_a_rejection(tmp_path):
         await store.close()
 
 
+def _no_seed_workflow(tmp_path: Path) -> str:
+    """A refiner-style KSamplerAdvanced (no noise, so no seed) and a mapped text slot."""
+    wf = tmp_path / "noseed.json"
+    wf.write_text(json.dumps({
+        "1": {"class_type": "KSamplerAdvanced", "inputs": {"noise_seed": 1, "add_noise": "disable"}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "a chair"}},
+    }))
+    return str(wf)
+
+
+@pytest.mark.parametrize("kind", list(AssetKind))
+async def test_a_retry_that_cannot_change_the_image_is_not_paid_for(tmp_path, kind):
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        asset = Asset(id="a0", kind=kind, workflow=_no_seed_workflow(tmp_path), frame_count=1)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert (rec.state, comfy._n, runner._done_count) == (AssetState.PARKED_APPROVAL, 1, 1)
+        assert "no seed the controller can change" in rec.last_error.exception_message
+        await store.accept("a0")  # a person can still keep the image
+        assert len(read_all_records(store)[0].output_paths) == 1
+    finally:
+        await store.close()
+
+
+async def test_a_fix_that_changes_the_graph_is_still_tried_without_a_seed(tmp_path):
+    judge = FakeJudge()
+    for name in ("check0", "check1"):  # the second time the same fix changes nothing
+        judge.queue_fail(name=name, fix=FixProposal(action="rewrite_slot", slot="colour", text="red"))
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        asset = Asset(id="a0", workflow=_no_seed_workflow(tmp_path), inputs={"slot_nodes": {"colour": "5"}})
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert [g["5"]["inputs"]["text"] for g in comfy.graphs] == ["a chair", "a chair, red"]
+        assert read_all_records(store)[0].state is AssetState.PARKED_APPROVAL
+    finally:
+        await store.close()
+
+
+async def test_a_rejected_image_found_after_a_crash_is_parked_without_a_seed(tmp_path):
+    class _Remembers(_ScriptedComfy):
+        async def history(self, prompt_id: str):
+            return {"status": {"status_str": "success"}, "outputs": {"9": {"images": [{"filename": "x.png"}]}}}
+
+    judge = FakeJudge()
+    judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))
+    comfy = _Remembers(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        await store.load_batch([Asset(id="a0", workflow=_no_seed_workflow(tmp_path))])
+        await store.claim_next(job_key_fn=runner._job_key_fn)
+        await store.record_submission("a0", "before-the-crash")
+        await asyncio.wait_for(runner.run(), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert (rec.state, comfy._n, rec.output_paths) == (AssetState.PARKED_APPROVAL, 0, ["x.png"])
+    finally:
+        await store.close()
+
+
 async def test_requeued_asset_carries_on_from_its_last_fix(tmp_path):
     """H12, single images: a stop during a repair forgot the fix, so the next
     claim remade the image already rejected."""

@@ -33,7 +33,7 @@ from typing import Any, Callable
 
 import structlog
 
-from .adapters.comfy_http import ComfyValidationError, graph_hash, outcome_from_history, patch_graph, positive_text_nodes
+from .adapters.comfy_http import ComfyValidationError, graph_hash, outcome_from_history, patch_graph, positive_text_nodes, seed_inputs
 from .adapters.frame_consistency import FrameConsistencyChecker
 from .core.policy import CircuitBreaker, ErrorClassifier, RetryPolicy, DEFAULT_CLASSIFIER
 from .core.sequence import QCCompare, RegenerateFrame, SequenceRepairPlanner
@@ -312,6 +312,17 @@ def _repeated_failure(counts: Counter[str], verdict: QCVerdict) -> ExecutionErro
         prompt_id="",
         exception_type="RepeatedCheckFailure",
         exception_message=f"failed the same check twice: {', '.join(repeated)}",
+    )
+
+
+def _same_image_again(what: str) -> ExecutionError:
+    """The reason to park instead of paying for a graph that was already
+    rejected. The same type as above, so `comfyctl accept` takes the image."""
+    return ExecutionError(
+        prompt_id="",
+        exception_type="RepeatedCheckFailure",
+        exception_message=f"the judge rejected {what}, and a retry would make the same one again: "
+        "the workflow has no seed the controller can change",
     )
 
 
@@ -617,20 +628,18 @@ class BatchRunner:
         elif asset.id not in self._failed_checks:
             _repeated_failure(self._failed_checks[asset.id], record.last_verdict)
 
+        if record.regenerations and not seed_inputs(graph):
+            log.warning("regenerate.no_seed_to_change", asset_id=asset.id, workflow=asset.workflow)
         seed = _first_seed(record)
-        tried: list[dict[str, Any]] = []  # this claim's graphs, none of which may be sent twice
+        # The graphs that may not be sent again: this claim's, and for a requeued
+        # rejection the one without any fix, which an earlier claim sent.
+        tried: list[dict[str, Any]] = []
+        if record.last_verdict is not None:
+            tried.append(_apply_qc_fix(graph, FixProposal(), asset=asset, seed=seed))
+        rejected_paths = record.output_paths
         qc_round = 0
 
         while True:
-            # The QC-repair loop submits a fresh generation per round. Without
-            # this check the only budget/stop gate is between whole assets
-            # (_worker_loop), so a stop requested mid-asset is ignored for as
-            # many rounds as the retry policy allows.
-            halt = await self._halt_reason()
-            if halt is not None:
-                await self._yield_claim_for_halt(record, halt, where="qc_retry_loop", detail=qc_round)
-                return
-
             job_key = record.job_key if qc_round == 0 else f"{record.job_key}_qc{qc_round}"
             # `last_verdict` rejected the image this one replaces: last round's,
             # or the one a requeued asset's earlier claim ended on.
@@ -643,7 +652,25 @@ class BatchRunner:
             if rejected is not None and (fix.action == "reseed" or qc_round == 0 or patched in tried):
                 seed = self._rng.getrandbits(32)
                 patched = _apply_qc_fix(graph, fix, asset=asset, seed=seed)
+            if rejected is not None and patched in tried:
+                self._failed_checks.pop(asset.id, None)
+                await self.store.transition(
+                    asset.id, AssetState.PARKED_APPROVAL, error=_same_image_again("this image"), verdict=rejected,
+                    output_paths=rejected_paths,
+                )
+                await self._mark_progress_and_check_milestones()
+                return
             tried.append(patched)
+
+            # The QC-repair loop submits a fresh generation per round. Without
+            # this check the only budget/stop gate is between whole assets
+            # (_worker_loop), so a stop requested mid-asset is ignored for as
+            # many rounds as the retry policy allows.
+            halt = await self._halt_reason()
+            if halt is not None:
+                await self._yield_claim_for_halt(record, halt, where="qc_retry_loop", detail=qc_round)
+                return
+
             if qc_round and rejected is not None:
                 await self.store.begin_retry_round(asset.id, job_key, rejected)
 
@@ -704,6 +731,7 @@ class BatchRunner:
                 return
 
             record.last_verdict = verdict
+            rejected_paths = outcome.output_paths
             qc_round += 1
 
     async def _await_outcome(self, record: AssetRecord, prompt_id: str) -> JobOutcome | None:
@@ -1045,6 +1073,7 @@ class BatchRunner:
         attempt_counts: dict[int, int] = {}  # QC regenerations only: the planner's retry budget
         frame_fixes: dict[int, FixProposal] = {}  # the judge's latest fix per frame
         submissions: Counter[int] = Counter()  # every submit, so no two share a job_key
+        tried: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)  # per frame, as in _process_single
 
         async def generate_frame(i: int) -> bool:
             """Returns True on success. False means the sequence is finished
@@ -1054,6 +1083,14 @@ class BatchRunner:
             # that just failed; derived, so a rerun after a crash repeats it.
             seed = (_first_seed(record) or 0) + i + attempt_counts.get(i, 0) * _FRAME_RESEED_STEP
             patched = _apply_qc_fix(graph, frame_fixes.get(i, FixProposal()), asset=asset, seed=seed)
+            if patched in tried[i]:
+                await self.store.transition(
+                    asset.id, AssetState.PARKED_APPROVAL, error=_same_image_again(f"frame {i}"),
+                    output_paths=all_frames(),
+                )
+                await self._mark_progress_and_check_milestones()
+                return False
+            tried[i].append(patched)
             exec_failures = 0
             while True:
                 # A manifest row is free to ask for thousands of frames, so the
@@ -1356,7 +1393,8 @@ class BatchRunner:
                     asset.id, AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=found.output_paths
                 )
             else:
-                await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=verdict)
+                await self.store.transition(asset.id, AssetState.RETRY_WAIT, retry_after_s=0.0, verdict=verdict,
+                                            output_paths=found.output_paths)
         else:
             error = found.error or ExecutionError(prompt_id=found.prompt_id, exception_message="unknown failure")
             cls = self.classifier.classify(error)

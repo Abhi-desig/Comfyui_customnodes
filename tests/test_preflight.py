@@ -283,6 +283,16 @@ async def test_check_comfy_reachable_pass_and_fail():
 # --------------------------------------------------------------- disk space
 
 
+def test_workflows_without_a_seed_to_change_are_named():
+    good = {"1": {"class_type": "RandomNoise", "inputs": {"noise_seed": 1}}}
+    bad = {"1": {"class_type": "SomeCustomSampler", "inputs": {"seed": 1}}}
+    assert preflight.check_seeds([]).status is preflight.Status.SKIP
+    assert preflight.check_seeds([("good.json", good)]).status is preflight.Status.PASS
+    result = preflight.check_seeds([("good.json", good), ("bad.json", bad)])
+    assert result.status is preflight.Status.WARN
+    assert "bad.json" in result.detail and "good.json" not in result.detail
+
+
 def test_check_disk_space_pass_with_low_threshold(tmp_path):
     result = preflight.check_disk_space(str(tmp_path), 0.0)
     assert result.status is preflight.Status.PASS
@@ -544,6 +554,7 @@ async def test_run_quick_end_to_end_full_pipeline(tmp_path, monkeypatch):
         assert "[  OK]  models_nodes" in text
         # --quick: no paid/e2e check should have run.
         assert "[SKIP]  end_to_end" in text
+        assert "workflow_seed" in text
         assert code == 0
     finally:
         await fc.stop()

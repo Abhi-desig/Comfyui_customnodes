@@ -28,7 +28,7 @@ from typing import Any, Callable, TextIO
 import aiohttp
 import structlog
 
-from .adapters.comfy_http import ComfyHTTP
+from .adapters.comfy_http import ComfyHTTP, seed_inputs
 from .config import AppConfig, ConfigError
 from .manifest import ManifestError, load_manifest
 from .models import Asset
@@ -245,6 +245,19 @@ async def check_models_nodes(session: aiohttp.ClientSession, base_url: str, work
     return PreflightResult("models_nodes", Status.PASS, f"all node types and models in {len(workflows)} workflow(s) exist")
 
 
+def check_seeds(workflows: list[tuple[str, dict]]) -> PreflightResult:
+    if not workflows:
+        return PreflightResult("workflow_seed", Status.SKIP, "no --manifest given")
+    if fixed := [label for label, graph in workflows if not seed_inputs(graph)]:
+        return PreflightResult(
+            "workflow_seed", Status.WARN,
+            f"no seed the controller can change in {', '.join(fixed)}: a rejected image waits for a person instead of "
+            "being retried, `regenerate` makes the same image again, and all frames of a sequence look the same",
+            "make the noise with KSampler, KSamplerAdvanced, SamplerCustom or RandomNoise (add_noise on).",
+        )
+    return PreflightResult("workflow_seed", Status.PASS, f"the seed can be changed in {len(workflows)} workflow(s)")
+
+
 def check_disk_space(output_dir: str | None, min_free_gb: float) -> PreflightResult:
     path = output_dir or "."
     note = "" if output_dir else " (comfy_output_dir not set; checked the current directory instead)"
@@ -400,6 +413,7 @@ async def run(
         results.append(await _safe("guard_patch", check_guard, resolve_comfyui_log_path(comfyui_log_file)))
         results.append(await _safe("launch_flags", check_launch_flags, argv))
         results.append(await _safe("models_nodes", check_models_nodes, session, cfg.comfy_base_url, workflows))
+        results.append(await _safe("workflow_seed", check_seeds, workflows))
         results.append(await _safe("disk_space", check_disk_space, cfg.comfy_output_dir, min_free_gb))
         results.append(await _safe("heartbeat_dir", check_heartbeat_dir, cfg.heartbeat_file))
         results.append(await _safe("slack", check_slack, cfg))
