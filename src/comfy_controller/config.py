@@ -11,10 +11,13 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
+import structlog
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from .manifest import DEFAULT_MAX_FRAME_COUNT
+
+log = structlog.get_logger(__name__)
 
 # Keys that must never appear anywhere in the YAML file (checked recursively,
 # case-insensitively) -- if a secret leaks into a committed config file, that
@@ -30,6 +33,8 @@ _SECRET_YAML_KEYS = {
 }
 
 _ENV_PREFIX = "COMFYCTL_"
+# Same prefix, but read elsewhere: ops/pod_entrypoint.sh and the fake-judge switch.
+_ENV_NOT_CONFIG = {"COMFYCTL_BIN", "COMFYCTL_ARGS", "COMFYCTL_ALLOW_FAKE_JUDGE"}
 
 
 class ConfigError(RuntimeError):
@@ -162,14 +167,20 @@ def _all_keys(node: Any, acc: set[str] | None = None) -> set[str]:
 
 
 def _apply_env_overrides(raw: dict[str, Any]) -> None:
-    """Non-secret overrides only, e.g. `COMFYCTL_DB_PATH=/tmp/x.db`. Only
-    top-level scalar fields are overridable this way -- nested config
-    (budget/supervisor/breaker) is YAML-only, which keeps this
-    mechanism simple and keeps secrets from sneaking in through it too."""
+    """Overrides such as `COMFYCTL_DB_PATH=/tmp/x.db`, for top-level scalar
+    fields only: the nested sections and the secrets (`exclude=True`) are not
+    settable this way. Anything else is named in a warning and skipped, so a
+    stray variable cannot stop every command."""
+    settable = {
+        name
+        for name, f in AppConfig.model_fields.items()
+        if not f.exclude and isinstance(f.default, (str, int, float, type(None)))
+    }
     for key, value in os.environ.items():
-        if not key.startswith(_ENV_PREFIX):
+        if not key.startswith(_ENV_PREFIX) or key in _ENV_NOT_CONFIG:
             continue
         field_name = key[len(_ENV_PREFIX) :].lower()
-        if field_name in _SECRET_YAML_KEYS:
-            continue
-        raw[field_name] = value
+        if field_name in settable:
+            raw[field_name] = value
+        else:
+            log.warning("config_env_var_ignored", variable=key, reason="not a setting that can come from the environment")

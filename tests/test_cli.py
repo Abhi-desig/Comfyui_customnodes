@@ -85,6 +85,25 @@ def test_config_env_cannot_smuggle_a_secret(tmp_path, monkeypatch):
     assert cfg.anthropic_api_key is None  # the real env var (no prefix) wasn't set
 
 
+def test_stray_env_vars_are_named_in_a_warning_and_skipped(tmp_path, capsys, monkeypatch):
+    """L-h: COMFYCTL_BOGUS=1 used to fail every command. Goes through main()
+    because the warning has to reach the operator's stderr."""
+    cfg_path = _write_yaml(tmp_path / "cfg.yaml", {"judge_backend": "fake", "db_path": str(tmp_path / "unused.db")})
+    ignored = ["COMFYCTL_BOGUS", "COMFYCTL_BUDGET", "COMFYCTL_MILESTONE_FRACTIONS", "COMFYCTL_SLACK_BOT_TOKEN"]
+    ours = ["COMFYCTL_BIN", "COMFYCTL_ARGS", "COMFYCTL_ALLOW_FAKE_JUDGE"]
+    for name in ignored + ours:
+        monkeypatch.setenv(name, "the-value")
+    monkeypatch.setenv("COMFYCTL_DB_PATH", str(tmp_path / "from_env.db"))
+
+    assert main(["status", "--config", str(cfg_path)]) == 0
+
+    err = capsys.readouterr().err
+    assert all(name in err for name in ignored)
+    assert not any(name in err for name in ours)
+    assert "the-value" not in err
+    assert (tmp_path / "from_env.db").exists()  # a real field still overrides
+
+
 def test_config_slack_notifier_requires_token(tmp_path, monkeypatch):
     monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
     monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
