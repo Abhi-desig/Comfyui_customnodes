@@ -629,8 +629,7 @@ class BatchRunner:
     async def _process_single(self, record: AssetRecord) -> None:
         asset = record.asset
         partition = asset.workflow
-        if not await self._await_breaker(partition):
-            await self._yield_claim_for_halt(record, "stop requested", where="breaker_wait")
+        if not await self._await_breaker(record):
             return
 
         try:
@@ -1032,8 +1031,7 @@ class BatchRunner:
             await self._mark_progress_and_check_milestones()
             return
 
-        if not await self._await_breaker(partition):
-            await self._yield_claim_for_halt(record, "stop requested", where="breaker_wait")
+        if not await self._await_breaker(record):
             return
         try:
             graph, _ = self._load_graph(asset.workflow)
@@ -1420,10 +1418,13 @@ class BatchRunner:
 
     # ------------------------------------------------------------- breaker
 
-    async def _await_breaker(self, partition: str) -> bool:
-        """False when the run was stopped while waiting."""
-        while not self.breaker.allow(partition):
-            if self._stop_event.is_set():
+    async def _await_breaker(self, record: AssetRecord) -> bool:
+        """False when a stop or a spent budget ended the wait; the claim is
+        then already handed back."""
+        while not self.breaker.allow(record.asset.workflow):
+            halt = await self._halt_reason()
+            if halt is not None:
+                await self._yield_claim_for_halt(record, halt, where="breaker_wait")
                 return False
             await self._sleep(1.0)
         return True
@@ -1606,7 +1607,9 @@ class BatchRunner:
                     exception_message=f"halted during {where}: {reason}",
                 ),
             )
-        self._stop_event.set()
+        if not self._stop_event.is_set():  # so the reason is a spent budget, found here first
+            self._stop_event.set()
+            await self._safe_notify(self.notifier.alert, "Budget exceeded", reason)
 
     async def _budget_exceeded(self) -> str | None:
         b = self.config.budget

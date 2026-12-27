@@ -839,6 +839,31 @@ async def test_stop_during_a_breaker_wait_hands_the_claim_back_and_still_reports
         await store.close()
 
 
+async def test_spent_budget_ends_a_breaker_wait_with_one_alert(tmp_path):
+    """The breaker wait only looked at the stop event, so a run past its
+    wall-clock limit sat out the whole cooldown (minutes to hours) on a paid box."""
+    wf = _workflow_json(tmp_path)
+    breaker = CircuitBreaker(now=time.monotonic, failure_threshold=1)
+    breaker.record_failure(wf, ErrorClass.PERMANENT)
+    runner, store = _make_runner(_ScriptedComfy(lambda *_: None), FakeJudge(), tmp_path / "s.db", breaker=breaker)
+    runner.config.budget = BudgetLimits(max_wall_clock_s=0.5)
+    alerts: list[str] = []
+
+    async def alert(title: str, _detail: str) -> None:
+        alerts.append(title)
+
+    runner.notifier.alert = alert
+    try:
+        assets = [Asset(id=f"a{i}", workflow=wf) for i in range(2)]
+        assert await asyncio.wait_for(runner.run(assets), timeout=5.0) is False
+        for rec in read_all_records(store):
+            assert rec.state is AssetState.RETRY_WAIT
+        assert "wall-clock budget exceeded" in read_all_records(store)[0].last_error.exception_message
+        assert alerts == ["Budget exceeded"]
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize(("kind", "generations"), [(AssetKind.SINGLE, 2), (AssetKind.SEQUENCE, 3)])
 async def test_same_check_failing_twice_parks_the_asset(tmp_path, kind, generations):
     """C8: an image that kept failing one check used up every retry on it."""
