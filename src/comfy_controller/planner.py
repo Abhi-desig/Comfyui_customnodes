@@ -154,6 +154,8 @@ def build_plan(
     # shortcut: tokens per judge call are calibration's assumptions, for a 1024x1024 image (plan never
     # calls the API); replace with averages of logged usage once run_log records tokens.
     judge_calls = sum(w.jobs for w in workflows) * max(1, rubric.self_consistency_n)
+    if rubric.checks and all(c.decided_by == "code" for c in rubric.checks):
+        judge_calls = 0  # nothing is left to ask Claude
 
     def cost(model: str) -> float:
         if model not in rubric.pricing:

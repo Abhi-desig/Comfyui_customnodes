@@ -10,9 +10,11 @@ arithmetic -- nothing here trusts the planner's own numbers back at it.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime as dt
 import json
 import sqlite3
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -240,6 +242,13 @@ def test_judge_cost_arithmetic(tmp_path):
     # 1500 tokens of text and 1398 for a 1024x1024 image @ $3, 700 of reply @ $15.
     assert plan.judge_calls == 6
     assert plan.judge_usd == pytest.approx(6 * ((1500 + 1398) * 3.0 + 700 * 15.0) / 1e6)
+
+
+def test_a_rubric_decided_by_code_costs_nothing(tmp_path):
+    check = SimpleNamespace(decided_by="code", exemplar_images=[])
+    rubric = dataclasses.replace(_rubric(), checks=(check,))
+    plan = build_plan([Asset(id="a", workflow="wf.json")], db_path=_make_db(tmp_path), rubric=rubric, assume_seconds=10.0)
+    assert (plan.judge_calls, plan.judge_usd) == (0, 0.0)
 
 
 def test_two_tiers_give_a_cost_range(tmp_path):
