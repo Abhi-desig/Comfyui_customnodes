@@ -758,6 +758,34 @@ async def test_queued_jobs_count_their_execution_time_not_their_wait(tmp_path):
         await _teardown_comfy(fc, comfy)
 
 
+async def test_a_lost_jobs_wait_does_not_count_measured_jobs_twice(tmp_path):
+    """Queued 60 s behind a measured 50 s job, then lost in a restart."""
+    now = 0.0
+
+    class _LosesP2(_ScriptedComfy):
+        async def await_outcome(self, prompt_id: str, timeout: float) -> JobOutcome:
+            nonlocal now
+            if prompt_id == "p1":
+                now = 50.0
+                return JobOutcome(prompt_id=prompt_id, succeeded=True, output_paths=["x.png"], gpu_seconds=50.0)
+            while now < 50.0 or not runner._gpu_seconds:
+                await asyncio.sleep(0)
+            now = 60.0
+            return JobOutcome(prompt_id=prompt_id, succeeded=False)
+
+    runner, store = _make_runner(_LosesP2(_saves_all), FakeJudge(), tmp_path / "s.db")
+    runner._clock = lambda: now
+    try:
+        await store.load_batch([Asset(id="a0", workflow="w.json"), Asset(id="a1", workflow="w.json")])
+        claims = [await store.claim_next(), await store.claim_next()]
+        await asyncio.wait_for(
+            asyncio.gather(runner._await_outcome(claims[1], "p2"), runner._await_outcome(claims[0], "p1")), timeout=10.0
+        )
+        assert runner._gpu_seconds == 60.0
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("kind", [AssetKind.SINGLE, AssetKind.SEQUENCE])
 async def test_failed_jobs_count_as_gpu_time_and_can_trip_the_budget(tmp_path, kind):
     def out_of_memory_after_40s(prompt_id: str, _graph: dict[str, Any]) -> JobOutcome:
@@ -789,10 +817,10 @@ async def test_jobs_with_no_measured_time_count_the_wall_time_they_waited_once(t
         rec = await store.claim_next()
         await store.record_submission("a0", "p")
         for _ in range(4):
-            await runner._count_gpu_time(rec, "p", None, t0=0.0)
+            await runner._count_gpu_time(rec, "p", None, t0=0.0, counted_before=0.0)
         assert runner._gpu_seconds == 100.0
         now = 150.0
-        await runner._count_gpu_time(rec, "p", None, t0=120.0)
+        await runner._count_gpu_time(rec, "p", None, t0=120.0, counted_before=100.0)
         assert runner._gpu_seconds == 130.0
         assert _logged_gpu_seconds(store) == [None]
     finally:

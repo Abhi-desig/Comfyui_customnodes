@@ -409,7 +409,6 @@ class BatchRunner:
         self._done_count = 0
         self._milestones_hit: set[float] = set()
         self._gpu_seconds = 0.0
-        self._unmeasured_until = float("-inf")
         self._start_time = 0.0
         self._last_progress_at = 0.0
         self._stall_alerted = False
@@ -742,7 +741,7 @@ class BatchRunner:
         out the timeout instead would let the heartbeat go stale and the
         dead-man's switch kill the box before the final sync.
         """
-        t0 = self._clock()
+        t0, counted_before = self._clock(), self._gpu_seconds
         wait = asyncio.ensure_future(
             self.comfy.await_outcome(prompt_id, timeout=self.config.await_outcome_timeout_s)
         )
@@ -773,24 +772,24 @@ class BatchRunner:
                     prompt_id=prompt_id, exception_type="TimeoutError", exception_message="await_outcome timed out"
                 ),
             )
-        await self._count_gpu_time(record, prompt_id, outcome.gpu_seconds, t0)
+        await self._count_gpu_time(record, prompt_id, outcome.gpu_seconds, t0, counted_before)
         return outcome
 
     async def _count_gpu_time(
-        self, record: AssetRecord, prompt_id: str, gpu_seconds: float | None, t0: float
+        self, record: AssetRecord, prompt_id: str, gpu_seconds: float | None, t0: float, counted_before: float
     ) -> None:
         """Add one job, failed or not, to the GPU budget and to its run_log row.
 
         With no measured time (a timeout, a lost prompt) the budget counts the
         whole wait since `t0`, so it still trips on a ComfyUI that never answers.
-        One GPU: seconds several such jobs waited through together count once.
+        One GPU: what other jobs added since then (the budget was at
+        `counted_before`) is part of that wait, not on top of it.
         That is an upper bound, not a measurement, so it stays out of run_log.
         """
         async with self._stats_lock:
             if gpu_seconds is None:
-                now = self._clock()
-                self._gpu_seconds += now - max(t0, self._unmeasured_until)
-                self._unmeasured_until = now
+                waited, counted = self._clock() - t0, self._gpu_seconds - counted_before
+                self._gpu_seconds += max(0.0, waited - counted)
                 return
             self._gpu_seconds += gpu_seconds
         await self.store.record_gpu_seconds(record.asset.id, prompt_id, gpu_seconds)
