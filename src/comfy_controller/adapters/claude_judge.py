@@ -21,7 +21,8 @@ rationale, this is the short version):
   8. Cost accounting via `CostTracker`.
   9. Two tiers, only once calibration has proved a cheaper model good enough
      (`_calibrated_model()`): that model votes first, and `model` answers again
-     every required check that got even one "fail".
+     every required check that got even one "fail". `model` also checks a fixed
+     5% of what the first model passes, so a drop in its quality shows up.
 
 QCVerdict.passed (in models.py) is an unconditional AND over every entry, and
 False when there are none. So only `required: true` rubric checks are allowed
@@ -34,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import html
 import io
 from collections import Counter
@@ -67,6 +69,8 @@ _MAX_BRIEF_CHARS = 2000
 # One image, both tiers and retries included. The SDK obeys any `retry-after`, however long,
 # and a worker waiting past the dead-man's heartbeat limit (20 min) gets the box torn down.
 _MAX_CALL_S = 600.0
+
+_SPOT_CHECK_PERCENT = 5
 
 _FIX_ACTIONS_WITH_DELTA = {"adjust_steps", "adjust_strength"}
 
@@ -324,6 +328,11 @@ def _brief_block(asset: Asset) -> str:
     return f"<creative_brief>{html.escape(brief[:_MAX_BRIEF_CHARS], quote=False)}</creative_brief>"
 
 
+def _is_spot_checked(asset_id: str) -> bool:
+    """The same images every time, so a restarted or repeated run agrees with itself."""
+    return int(hashlib.sha256(asset_id.encode()).hexdigest(), 16) % 100 < _SPOT_CHECK_PERCENT
+
+
 def build_client(api_key: str) -> anthropic.AsyncAnthropic:
     """The one place the API client is built. The SDK owns retries (429, 5xx,
     529, dropped connections; it honours retry-after), so nothing here loops."""
@@ -452,12 +461,30 @@ class ClaudeJudge:
                     c.name for s in samples for c in s.checks if not c.passed and c.name in self._asked_required
                 )
                 if not doubted:
-                    return self._combine(samples)
+                    verdict = self._combine(samples)
+                    if not (verdict.passed and _is_spot_checked(asset.id)):
+                        return verdict
+                    second = self._combine(await self._votes(asset, images, top, measured, deadline))
+                    return self._compare_spot_check(asset, second)
                 # `_combine` refuses a verdict with a required check nobody answered, so carry over the settled ones.
                 settled = [c for s in samples for c in s.checks if c.name not in doubted]
                 return self._combine(await self._votes(asset, images, top, settled, deadline, only=doubted))
 
         return self._combine(await self._votes(asset, images, top, measured, deadline))
+
+    def _compare_spot_check(self, asset: Asset, verdict: QCVerdict) -> QCVerdict:
+        """`verdict` is the top model's, on an image the first model passed."""
+        first_tier, top = self._config.first_tier_model, self._config.model
+        if verdict.passed:
+            log.info("judge.spot_check_agreed", asset_id=asset.id, first=first_tier, then=top)
+            return verdict
+        failed = ", ".join(verdict.failed_checks)
+        log.warning("judge.spot_check_disagreed", asset_id=asset.id, first=first_tier, then=top, failed=failed)
+        disagreement = CheckResult(
+            name="_low_confidence", evidence=f"spot check: {first_tier} passed this image, {top} failed {failed}", passed=False
+        )
+        checks = [c for c in verdict.checks if c.name != "_low_confidence"]
+        return verdict.model_copy(update={"checks": [*checks, disagreement]})
 
     async def _votes(
         self,
