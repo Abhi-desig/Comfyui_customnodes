@@ -314,7 +314,7 @@ def check_judge(cfg: AppConfig) -> tuple[PreflightResult, Any]:
         judge = _build_judge(cfg)
     except Exception as exc:  # noqa: BLE001 - whatever stops the judge being built also stops the run
         return PreflightResult(
-            "judge", Status.FAIL, f"{type(exc).__name__}: {exc}", f"fix rubric_path ({cfg.rubric_path!r}) or that file.",
+            "judge", Status.FAIL, f"{type(exc).__name__}: {exc}", f"fix judge_backend, rubric_path ({cfg.rubric_path!r}) or that file.",
         ), None
     return PreflightResult("judge", Status.PASS, f"judge_backend={cfg.judge_backend} is ready"), judge
 

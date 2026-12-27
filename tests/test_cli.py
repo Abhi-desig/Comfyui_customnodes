@@ -291,9 +291,10 @@ def test_cli_approve_requeues_for_regeneration_not_saved(tmp_path, capsys):
     assert rec.output_paths == []
 
 
-async def test_cli_approve_then_resume_actually_regenerates(tmp_path):
+async def test_cli_approve_then_resume_actually_regenerates(tmp_path, monkeypatch):
     """The end-to-end contract: `approve` followed by `resume` must produce a
     brand new SAVED asset, not just flip a status flag."""
+    monkeypatch.setenv("COMFYCTL_ALLOW_FAKE_JUDGE", "1")
     fc = FakeComfy(FakeComfyState())
     base = await fc.start()
     try:
@@ -395,7 +396,15 @@ def test_cli_bad_config_path_reports_error_not_traceback(tmp_path, capsys):
 # ---------------------------------------------------------------- CLI: run/resume
 
 
-async def test_cli_run_end_to_end_then_resume(tmp_path):
+@pytest.mark.parametrize("command", ["run", "resume"])
+def test_cli_refuses_the_fake_judge_without_the_env_var(tmp_path, monkeypatch, capsys, command):
+    monkeypatch.delenv("COMFYCTL_ALLOW_FAKE_JUDGE", raising=False)
+    cfg_path = _write_yaml(tmp_path / "cfg.yaml", {"judge_backend": "fake", "db_path": str(tmp_path / "x.db")})
+    assert main([command, "--config", str(cfg_path), "m.yaml"]) == 1
+    assert "COMFYCTL_ALLOW_FAKE_JUDGE=1" in capsys.readouterr().err
+
+
+async def test_cli_run_end_to_end_then_resume(tmp_path, monkeypatch):
     """Exercises the CLI's own wiring (`cli._run_batch`, which `cmd_run` and
     `resume` both call) against a real FakeComfy server. This calls the
     async entry point directly rather than going through `main()`'s argv
@@ -403,6 +412,7 @@ async def test_cli_run_end_to_end_then_resume(tmp_path):
     be nested inside the event loop this test itself needs to keep FakeComfy's
     aiohttp server alive across two runs. `test_cli_argparse_dispatches_each_
     subcommand` covers that `main()` reaches these same functions."""
+    monkeypatch.setenv("COMFYCTL_ALLOW_FAKE_JUDGE", "1")
     fc = FakeComfy(FakeComfyState())
     base = await fc.start()
     try:
@@ -439,10 +449,11 @@ async def test_cli_run_end_to_end_then_resume(tmp_path):
         await fc.stop()
 
 
-async def test_cli_run_exit_codes_tell_halted_and_sigterm_apart_from_finished(tmp_path):
+async def test_cli_run_exit_codes_tell_halted_and_sigterm_apart_from_finished(tmp_path, monkeypatch):
     """M13/H2: ops/on_controller_stop.sh tears the box down only on 0 (finished)
     or 3 (halted after an alert). A budget stop must not look like a finished
     batch, and a SIGTERM (systemctl stop/restart) must not look like either."""
+    monkeypatch.setenv("COMFYCTL_ALLOW_FAKE_JUDGE", "1")
     import asyncio
     import os
     import signal

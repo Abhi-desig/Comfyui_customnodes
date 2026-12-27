@@ -14,6 +14,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import os
 import signal
 import sys
 import time
@@ -109,9 +110,13 @@ def _build_notifier(cfg: AppConfig) -> NotifierPort:
 
 def _build_judge(cfg: AppConfig):
     if cfg.judge_backend == "fake":
-        # For dry runs/dev only -- `AppConfig.load` already refuses
-        # judge_backend=claude without ANTHROPIC_API_KEY, so this branch is
-        # the escape hatch for testing the wiring without a real API key.
+        # For dry runs/dev only: it passes every image without looking.
+        if os.environ.get("COMFYCTL_ALLOW_FAKE_JUDGE") != "1":
+            raise ConfigError(
+                "judge_backend=fake passes every image without looking at it. Use judge_backend: claude, "
+                "or set COMFYCTL_ALLOW_FAKE_JUDGE=1 if this is only a dry run."
+            )
+        log.warning("fake_judge_in_use", detail="every image passes without being looked at")
         return FakeJudge()
     from .adapters.claude_judge import ClaudeJudge, RubricConfig, build_client
 

@@ -28,6 +28,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -416,7 +417,7 @@ def spawn_controller(
     args = [sys.executable, "-m", "comfy_controller.cli", mode, "--config", str(config_path)]
     if manifest_path is not None:
         args.append(str(manifest_path))
-    return subprocess.Popen(args, cwd=str(_REPO_ROOT))
+    return subprocess.Popen(args, cwd=str(_REPO_ROOT), env={**os.environ, "COMFYCTL_ALLOW_FAKE_JUDGE": "1"})
 
 
 async def sigkill_and_wait(proc: subprocess.Popen, *, timeout: float = 10.0) -> int:

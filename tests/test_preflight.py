@@ -495,10 +495,11 @@ async def test_run_fails_on_a_missing_rubric_even_with_quick(tmp_path, monkeypat
     assert "missing.yaml" in out.getvalue()
 
 
-async def test_run_quick_end_to_end_full_pipeline(tmp_path):
+async def test_run_quick_end_to_end_full_pipeline(tmp_path, monkeypatch):
     """A close-to-real run() against FakeComfy + judge_backend=fake, with
     --quick equivalent semantics disabled so end_to_end actually runs, and a
     manifest so every manifest-gated check gets exercised."""
+    monkeypatch.setenv("COMFYCTL_ALLOW_FAKE_JUDGE", "1")
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     state = FakeComfyState(output_dir=out_dir, step_delay=0.0, argv=["main.py", "--cache-none", "--disable-dynamic-vram"])
@@ -536,7 +537,8 @@ async def test_run_quick_end_to_end_full_pipeline(tmp_path):
         await fc.stop()
 
 
-async def test_run_non_quick_runs_full_end_to_end(tmp_path):
+async def test_run_non_quick_runs_full_end_to_end(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMFYCTL_ALLOW_FAKE_JUDGE", "1")
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     state = FakeComfyState(output_dir=out_dir, step_delay=0.0, argv=["main.py", "--cache-none", "--disable-dynamic-vram"])
