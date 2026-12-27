@@ -169,8 +169,8 @@ def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
 
     It is the text behind the sampler that starts the image (none of its
     latent comes from another sampler), plus every later sampler's encoder
-    holding the same text, such as an SDXL refiner's. A later pass with its own
-    text keeps it. Two different texts, combined or in parallel, are not certain.
+    holding only that text or a part of its inputs, such as an SDXL refiner's.
+    A later pass with its own text, or a blank one, keeps it. Two different texts, combined or in parallel, are not certain.
     """
     samplers = {i: n for i, n in _used_nodes(graph).items() if n["class_type"] in _SAMPLERS}
 
@@ -190,7 +190,10 @@ def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
     main = [e for i in first for e in encoders[i]]
     if not all(encoders[i] for i in first) or any(texts(e) != texts(main[0]) for e in main):
         return []
-    return list(dict.fromkeys(e for found in encoders.values() for e in found if main and texts(e) == texts(main[0])))
+    return list(dict.fromkeys(
+        e for found in encoders.values() for e in found
+        if main and (texts(e) == texts(main[0]) or {""} != texts(e) <= texts(main[0]))
+    ))
 
 
 def patch_graph(

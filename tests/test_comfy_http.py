@@ -164,6 +164,10 @@ _FLUX = {
         ({"r": _node("KSamplerAdvanced", positive=["re", 0], negative=["-", 0], latent_image=["s", 0]),
           "re": _node("CLIPTextEncodeSDXLRefiner", text="old"),
           "s": _node("KSamplerAdvanced", positive=["+", 0], negative=["-", 0])}, ["+", "re"]),
+        # The base has two texts, the refiner one of them; a blank second pass stays blank.
+        ({"s": _node("KSampler", positive=["e", 0]), "e": _node("CLIPTextEncodeSDXL", text_g="old", text_l=""),
+          "r": _node("KSampler", positive=["re", 0], latent_image=["s", 0]), "re": _text("old"),
+          "z": _node("KSampler", positive=["b", 0], latent_image=["r", 0]), "b": _text("")}, ["e", "re"]),
         # A detail pass with its own text keeps it.
         ({"r": _node("KSampler", positive=["d", 0], negative=["-", 0], latent_image=["v", 0]), "d": _text("sharp face"),
           "v": _node("VAEEncode", pixels=["w", 0]), "w": _node("VAEDecode", samples=["s", 0]),
