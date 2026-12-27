@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import logging
 import os
+import shlex
 import signal
 import sys
 import time
@@ -362,7 +363,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
 def cmd_regenerate(args: argparse.Namespace) -> int:
     """Make a rejected image again. `approve` is the old name for this."""
     _review(args, SQLiteStore.requeue_for_regeneration)
-    print(f"{args.asset_id} will be regenerated (PENDING). Run `comfyctl resume --config {args.config}` to start.")
+    resume = f"comfyctl resume --config {shlex.quote(args.config)}"
+    print(f"{args.asset_id} will be regenerated (PENDING). Run `{resume}` to start.")
     return 0
 
 

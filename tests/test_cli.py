@@ -283,12 +283,12 @@ def test_cli_approve_requeues_for_regeneration_not_saved(tmp_path, capsys):
     comfyctl resume` has to be the thing that actually regenerates it."""
     db_path = tmp_path / "s.db"
     _seeded_store(db_path)
-    cfg_path = _write_yaml(tmp_path / "cfg.yaml", {"judge_backend": "fake", "db_path": str(db_path)})
+    cfg_path = _write_yaml(tmp_path / "my cfg.yaml", {"judge_backend": "fake", "db_path": str(db_path)})
 
     rc = main(["approve", "--config", str(cfg_path), "a0"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert f"comfyctl resume --config {cfg_path}" in out
+    assert f"comfyctl resume --config '{cfg_path}'" in out
     assert "regenerat" in out.lower()
 
     store = SQLiteStore(db_path)
