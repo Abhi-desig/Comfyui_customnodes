@@ -65,6 +65,8 @@ _MAX_SAMPLER_STEPS = 150
 
 # Larger than any frame_count, so frame i's retry seed is never another frame's first seed.
 _FRAME_RESEED_STEP = 1_000_003
+# Larger than any seed offset the frames of one run can reach.
+_REGENERATE_SEED_STEP = 1_000_000_000_039
 
 _NO_OUTPUT_MESSAGE = "job reported success but produced no output files"
 
@@ -315,6 +317,13 @@ def _apply_qc_fix(
                 inputs["text"] = compose_slot_text(original if isinstance(original, str) else "", addition)
 
     return patched
+
+
+def _first_seed(record: AssetRecord) -> int | None:
+    """The manifest's seed, or a new repeatable one for each `comfyctl regenerate`."""
+    if record.regenerations == 0:
+        return record.asset.seed
+    return (record.asset.seed or 0) + record.regenerations * _REGENERATE_SEED_STEP
 
 
 def _needs_a_person(verdict: QCVerdict) -> bool:
@@ -629,7 +638,7 @@ class BatchRunner:
             await self._finish_unloadable_workflow(asset, exc)
             return
 
-        seed = asset.seed
+        seed = _first_seed(record)
         patched = _apply_qc_fix(graph, FixProposal(), asset=asset, seed=seed)
         qc_round = 0
 
@@ -1024,7 +1033,7 @@ class BatchRunner:
             back because the run was stopped."""
             # Every regeneration gets its own seed, so it can't return the pixels
             # that just failed; derived, so a rerun after a crash repeats it.
-            seed = (asset.seed or 0) + i + attempt_counts.get(i, 0) * _FRAME_RESEED_STEP
+            seed = (_first_seed(record) or 0) + i + attempt_counts.get(i, 0) * _FRAME_RESEED_STEP
             patched = _apply_qc_fix(graph, frame_fixes.get(i, FixProposal()), asset=asset, seed=seed)
             exec_failures = 0
             while True:

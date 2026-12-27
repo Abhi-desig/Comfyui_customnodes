@@ -115,6 +115,7 @@ _MIGRATIONS: list[tuple[int, str]] = [
         """
         BEGIN IMMEDIATE;
         ALTER TABLE assets ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE assets ADD COLUMN regenerations INTEGER NOT NULL DEFAULT 0;
         UPDATE schema_version SET version=2;
         COMMIT;
         """,
@@ -180,6 +181,7 @@ class SQLiteStore:
             state=AssetState(row["state"]),
             attempt=row["attempt"],
             failure_count=row["failure_count"],
+            regenerations=row["regenerations"],
             job_key=row["job_key"],
             comfy_prompt_id=row["comfy_prompt_id"],
             output_paths=json.loads(row["output_paths_json"]),
@@ -485,17 +487,21 @@ class SQLiteStore:
         """`comfyctl regenerate`: reset a row that waits for a person to a fresh
         PENDING one. Admin-only, so not part of the frozen `StorePort`.
 
-        `attempt` and `crash_count` go back to 0 so the new run gets the same
-        full set of retries as any new asset. A manifest edit that
-        `load_batch` could not apply is applied here, and is also the one
-        reason a SAVED row can be made again.
+        It gets the same full set of retries as any new asset (claiming a
+        PENDING row zeroes `failure_count`). `attempt` keeps counting: a reused
+        job_key would let crash recovery pick up the rejected image. A manifest
+        edit that `load_batch` could not apply is applied here, and is also the
+        one reason a SAVED row can be made again; otherwise `regenerations`
+        gives the runner a new seed, or the same image would come back.
         """
         await asyncio.to_thread(
             self._review_sync,
             asset_id,
             """UPDATE assets
                SET asset_json=coalesce(json_extract(asset_json, '$.edited'), asset_json),
-                   state='pending', attempt=0, job_key=NULL, comfy_prompt_id=NULL,
+                   regenerations=CASE WHEN json_extract(asset_json, '$.edited') IS NULL
+                                      THEN regenerations+1 ELSE 0 END,
+                   state='pending', job_key=NULL, comfy_prompt_id=NULL,
                    output_paths_json='[]', last_error_json=NULL,
                    last_verdict_json=NULL, crash_count=0, retry_after=NULL,
                    reconciling=0

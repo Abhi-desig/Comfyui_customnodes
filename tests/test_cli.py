@@ -307,7 +307,7 @@ def test_cli_approve_requeues_for_regeneration_not_saved(tmp_path, capsys):
     # Fresh chances: attempt/crash_count reset, and the rejected run's own
     # verdict/output/error don't linger on a row that's about to be
     # regenerated from scratch.
-    assert rec.attempt == 0
+    assert rec.failure_count == 0
     assert rec.crash_count == 0
     assert rec.last_verdict is None
     assert rec.output_paths == []

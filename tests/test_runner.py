@@ -791,6 +791,36 @@ async def test_same_check_failing_twice_parks_the_asset(tmp_path, kind, generati
         await store.close()
 
 
+@pytest.mark.parametrize("kind", list(AssetKind))
+async def test_regenerate_makes_a_different_image_under_a_new_job_key(tmp_path, kind):
+    """M8 + H12: it remade the rejected image, from the same seed and job_key."""
+    judge = FakeJudge()
+    judge.queue_fail(name="_low_confidence", fix=FixProposal(action="none"))
+    if kind is AssetKind.SEQUENCE:  # its frames are repaired first
+        for _ in range(3):
+            judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="none"))
+    comfy = _ScriptedComfy(_saves_all)
+    asset = Asset(id="a0", kind=kind, workflow=_workflow_json(tmp_path), seed=7, frame_count=2)
+    store = None
+    keys = []
+    try:
+        for _ in range(2):
+            runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+            before = comfy._n
+            await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+            rec = read_all_records(store)[0]
+            keys.append(rec.job_key)
+            if rec.state is AssetState.PARKED_APPROVAL:
+                await store.requeue_for_regeneration("a0")
+                await store.close()
+        assert rec.state is AssetState.SAVED
+        assert keys[0] != keys[1]
+        seeds = [_sampler(g)["seed"] for g in comfy.graphs]
+        assert not set(seeds[:before]) & set(seeds[before:])
+    finally:
+        await store.close()
+
+
 async def test_failed_checks_are_counted_across_a_requeue_but_pseudo_checks_never(tmp_path):
     """C8: the count survives an execution failure between the two rejections."""
     judge = FakeJudge()

@@ -235,7 +235,8 @@ def test_regenerate_and_accept_only_touch_rows_that_wait_for_a_person(tmp_path, 
     before = _row_in(store, state)
     if state in ("parked_approval", "skipped_review", "judge_unavailable", "permanent_error"):
         run(store.requeue_for_regeneration("x"))
-        assert (_row(store)["state"], _row(store)["attempt"]) == ("pending", 0)
+        # The attempt number is part of the job_key, so it must never be reused.
+        assert (_row(store)["state"], _row(store)["attempt"], _row(store)["regenerations"]) == ("pending", 1, 1)
         assert _last_log(store) == ("pending", None, "approved_for_regeneration")
     else:
         with pytest.raises(ReviewRefused, match=f"is {state}"):

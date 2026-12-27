@@ -96,6 +96,7 @@ class AssetRecord(BaseModel):
     state: AssetState = AssetState.PENDING
     attempt: int = 0              # one per claim, so every claim gets its own job_key
     failure_count: int = 0        # real failures that earned a retry; what RetryPolicy reads
+    regenerations: int = 0        # times a person asked for another image; each gets a new seed
     job_key: str | None = None
     comfy_prompt_id: str | None = None
     output_paths: list[str] = Field(default_factory=list)
