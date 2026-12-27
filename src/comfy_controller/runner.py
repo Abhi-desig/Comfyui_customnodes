@@ -26,7 +26,7 @@ import random
 import re
 import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -973,32 +973,40 @@ class BatchRunner:
         goes to a person. Rows still unanswered stay JUDGE_UNAVAILABLE."""
         tried: Counter[str] = Counter()
         for delay in _REJUDGE_DELAYS_S:
-            rows = [
+            unjudged = [
                 r for r in read_all_records(self.store)
                 if r.state is AssetState.JUDGE_UNAVAILABLE and r.output_paths
                 # Sequence rows from before all frames were kept can't be finished.
                 and (r.asset.kind is AssetKind.SINGLE or len(r.output_paths) == r.asset.frame_count)
             ]
-            if not rows:
+            if not unjudged:
                 return
+            rows = deque(sorted(unjudged, key=lambda r: tried[r.asset.id]))  # untried ones first
             await self._sleep_unless_stopped(delay)
             misses = 0
-            for rec in sorted(rows, key=lambda r: tried[r.asset.id]):  # untried ones first
-                if misses >= _REJUDGE_MAX_MISSES:
-                    break
-                halt = await self._halt_reason()
-                if halt is not None:
-                    log.warning("rejudge.halted", reason=halt, remaining=len(rows))
-                    return
-                await self._maybe_touch_heartbeat()
-                tried[rec.asset.id] += 1
-                try:
-                    await self._rejudge(rec)
-                    misses = 0
-                except JudgeUnavailable:  # the only miss: the row stays as it is
-                    misses += 1
-                except Exception:  # noqa: BLE001 - one bad row must not cost the morning report
-                    log.exception("rejudge.failed", asset_id=rec.asset.id)
+
+            async def work_through_rows() -> None:
+                nonlocal misses
+                while rows and misses < _REJUDGE_MAX_MISSES:
+                    rec = rows.popleft()
+                    if await self._halt_reason() is not None:
+                        return
+                    await self._maybe_touch_heartbeat()
+                    tried[rec.asset.id] += 1
+                    try:
+                        await self._rejudge(rec)
+                        misses = 0
+                    except JudgeUnavailable:  # the only miss: the row stays as it is
+                        misses += 1
+                    except Exception:  # noqa: BLE001 - one bad row must not cost the morning report
+                        log.exception("rejudge.failed", asset_id=rec.asset.id)
+                    self._last_progress_at = self._clock()  # or the run is reported as stalled
+
+            await asyncio.gather(*(work_through_rows() for _ in range(max(1, self.config.concurrency))))
+            halt = await self._halt_reason()
+            if halt is not None:
+                log.warning("rejudge.halted", reason=halt)
+                return
 
     async def _rejudge(self, rec: AssetRecord) -> None:
         """Raises JudgeUnavailable when the judge is still down."""

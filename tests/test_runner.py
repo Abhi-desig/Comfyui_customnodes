@@ -468,6 +468,37 @@ async def test_rows_with_missing_files_do_not_use_up_the_rejudge_passes(tmp_path
         await store.close()
 
 
+async def test_rejudge_runs_in_parallel_and_every_row_counts_as_progress(tmp_path, monkeypatch):
+    """Judging one row at a time kept the box waiting, and more than 15 min of
+    it sent a false "Batch appears stalled" alert."""
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0,))
+    now, in_flight, peak, quiet = [0.0], 0, 0, 0.0
+
+    class _SlowJudge(FakeJudge):
+        async def judge(self, asset: Asset, image_paths: list[Path]):
+            nonlocal in_flight, peak, quiet
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            now[0] += 300.0
+            quiet = max(quiet, now[0] - runner._last_progress_at)
+            in_flight -= 1
+            return await super().judge(asset, image_paths)
+
+    wf = _workflow_json(tmp_path)
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), _SlowJudge(), tmp_path / "s.db", concurrency=3)
+    runner._clock = lambda: now[0]
+    try:
+        for i in range(9):
+            await _leave_unjudged(store, Asset(id=f"a{i}", workflow=wf), [f"{i}.png"])
+        await asyncio.wait_for(runner.run(), timeout=10.0)
+        assert await store.summary() == {AssetState.SAVED: 9}
+        assert peak == 3
+        assert quiet <= runner.config.stall_alert_s
+    finally:
+        await store.close()
+
+
 # -------------------------------------------------------------- kill and resume
 
 
