@@ -237,8 +237,9 @@ prefilter:
   brightness_max: 240.0              # above = effectively all-white/blown out
   aspect_ratio_min: 0.4
   aspect_ratio_max: 2.6
-  # Approximate AmberStudent brand colours (deep indigo / periwinkle / white).
-  # Swap for the real palette when the brand kit lands.
+  # PLACEHOLDER brand colours (deep indigo, periwinkle, white): put your own here.
+  # An image whose average colour is too far from all of them is rejected before
+  # Claude sees it, for example a mostly orange one. [] switches that off.
   brand_palette_rgb:
     - [26, 35, 126]
     - [92, 107, 192]
