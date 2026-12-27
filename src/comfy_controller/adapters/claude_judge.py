@@ -88,7 +88,7 @@ class RubricConfig:
     prefilter: PrefilterConfig = field(default_factory=PrefilterConfig)
     pricing: dict[str, dict[str, float]] = field(default_factory=dict)
     cache_read_multiplier: float = 0.1
-    cache_write_multiplier: float = 1.25
+    cache_write_multiplier: float = 2.0  # 1-hour writes; 5-minute ones cost 1.25
 
     @property
     def required_check_names(self) -> frozenset[str]:
@@ -123,20 +123,31 @@ class RubricConfig:
         }
         slot_allowlist = tuple(fix_raw.get("slot_allowlist", ()))
 
-        pricing_raw = dict(raw.get("pricing", {}))
+        cache_ttl = str(raw.get("cache_ttl", "1h"))
+        pricing_raw = dict(raw.get("pricing") or {})
         cache_read_multiplier = float(pricing_raw.pop("cache_read_multiplier", 0.1))
-        cache_write_multiplier = float(pricing_raw.pop("cache_write_multiplier", 1.25))
+        cache_write_multiplier = float(pricing_raw.pop("cache_write_multiplier", 2.0 if cache_ttl == "1h" else 1.25))
+
+        model = raw.get("model", "claude-opus-5")
+        cost_lever_model = raw.get("cost_lever_model", model)
+        for name in (model, cost_lever_model):
+            rates = pricing_raw.get(name) or {}
+            if not (rates.get("input_per_mtok") and rates.get("output_per_mtok")):
+                raise ConfigError(
+                    f"rubric has no price for model {name!r}, so the judge spend limit could never trip -- "
+                    "add input_per_mtok and output_per_mtok for it under `pricing:`"
+                )
 
         retry_raw = raw.get("retry", {})
         content_raw = raw.get("content_validation", {})
         sc_raw = raw.get("self_consistency", {})
 
         return cls(
-            model=raw.get("model", "claude-opus-5"),
-            cost_lever_model=raw.get("cost_lever_model", "claude-sonnet-5"),
+            model=model,
+            cost_lever_model=cost_lever_model,
             effort=raw.get("effort", "low"),
             max_tokens=int(raw.get("max_tokens", 4096)),
-            cache_ttl=str(raw.get("cache_ttl", "1h")),
+            cache_ttl=cache_ttl,
             self_consistency_n=int(sc_raw.get("n", 3)),
             max_retry_attempts=int(retry_raw.get("max_attempts", 2)),
             retry_after_default_s=float(retry_raw.get("retry_after_default_s", 5.0)),
@@ -167,7 +178,7 @@ class CostTracker:
 
     pricing: dict[str, dict[str, float]]
     cache_read_multiplier: float = 0.1
-    cache_write_multiplier: float = 1.25
+    cache_write_multiplier: float = 2.0  # 1-hour writes; 5-minute ones cost 1.25
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -176,9 +187,13 @@ class CostTracker:
     calls: int = 0
 
     def record(self, model: str, usage: Any) -> None:
-        rates = self.pricing.get(model, {})
+        rates = self.pricing.get(model)
+        if rates is None:  # RubricConfig.from_dict refuses this; only a hand-built config gets here
+            log.error("judge.no_price", model=model, detail="spend is counted as $0")
+            rates = {}
         input_rate = float(rates.get("input_per_mtok", 0.0))
         output_rate = float(rates.get("output_per_mtok", 0.0))
+        cache_read_rate = float(rates.get("cache_read_per_mtok", input_rate * self.cache_read_multiplier))
 
         input_tok = getattr(usage, "input_tokens", 0) or 0
         output_tok = getattr(usage, "output_tokens", 0) or 0
@@ -194,7 +209,7 @@ class CostTracker:
         cost = (
             input_tok * input_rate
             + output_tok * output_rate
-            + cache_read * input_rate * self.cache_read_multiplier
+            + cache_read * cache_read_rate
             + cache_creation * input_rate * self.cache_write_multiplier
         ) / 1_000_000
         self.total_usd += cost

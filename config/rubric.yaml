@@ -234,8 +234,12 @@ frame_consistency:
   histogram_bins: 32
 
 # $ per 1,000,000 tokens. Mirrors the Claude API pricing table; keep in sync
-# if prices change. cache_read/cache_write are multipliers on the input rate
-# (per Anthropic's documented ~0.1x / ~1.25x), not separate absolute rates.
+# if prices change (https://platform.claude.com/docs/en/about-claude/pricing).
+# Loading fails if `model` or `cost_lever_model` has no price here: an unpriced
+# model would count as $0 and the judge spend limit would never trip.
+# A cache read costs cache_read_multiplier x the input rate, unless the model
+# sets its own cache_read_per_mtok. Cache writes follow `cache_ttl` above:
+# 2x the input rate for 1h, 1.25x for 5m.
 # calibration.py's cost estimate reads this same table, so keeping it current
 # also keeps pre-flight spend estimates honest.
 pricing:
@@ -245,5 +249,15 @@ pricing:
   claude-sonnet-5:
     input_per_mtok: 2.00
     output_per_mtok: 10.00
+  claude-opus-5-5:
+    input_per_mtok: 4.00
+    output_per_mtok: 20.00
+    cache_read_per_mtok: 0.20
+  claude-sonnet-5-5:
+    input_per_mtok: 2.00
+    output_per_mtok: 10.00
+    cache_read_per_mtok: 0.10
+  claude-haiku-5-5:          # prompts up to 100,000 tokens; longer ones cost 5x
+    input_per_mtok: 0.10
+    output_per_mtok: 0.50
   cache_read_multiplier: 0.1
-  cache_write_multiplier: 1.25

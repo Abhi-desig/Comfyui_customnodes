@@ -392,6 +392,34 @@ async def test_optional_only_rubric_never_combines_to_a_verdict(asset: Asset, cl
         await judge.judge(asset, [clean_image])
 
 
+@pytest.mark.parametrize("key", ["model", "cost_lever_model"])
+@pytest.mark.parametrize("pricing", [{}, {"claude-new": {"input_per_mtok": 1.0}}])
+def test_rubric_with_an_unpriced_model_is_refused(tmp_path: Path, key: str, pricing: dict[str, Any]) -> None:
+    raw = {
+        "model": "claude-opus-5", key: "claude-new", "checks": [{"name": "a", "question": "?"}],
+        "pricing": {"claude-opus-5": {"input_per_mtok": 5.0, "output_per_mtok": 25.0}, **pricing},
+    }
+    with pytest.raises(ConfigError, match="no price for model 'claude-new'"):
+        RubricConfig.from_dict(raw, base_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("model", "usd"),  # 1M each of input, output, cache read and 1-hour cache write, from the public price list
+    [
+        ("claude-opus-5", 5 + 25 + 0.5 + 10),
+        ("claude-sonnet-5", 2 + 10 + 0.2 + 4),
+        ("claude-opus-5-5", 4 + 20 + 0.2 + 8),
+        ("claude-sonnet-5-5", 2 + 10 + 0.1 + 4),
+        ("claude-haiku-5-5", 0.1 + 0.5 + 0.01 + 0.2),
+    ],
+)
+def test_project_rubric_prices(model: str, usd: float) -> None:
+    config = RubricConfig.from_yaml(Path(__file__).resolve().parents[1] / "config" / "rubric.yaml")
+    judge = ClaudeJudge(_FakeClient([]), config)
+    judge.cost.record(model, _FakeUsage(1_000_000, 1_000_000, 1_000_000, 1_000_000))
+    assert judge.cost.total_usd == pytest.approx(usd)
+
+
 def test_cost_tracker_accumulates_across_calls() -> None:
     tracker = CostTracker(pricing={"claude-opus-5": {"input_per_mtok": 5.0, "output_per_mtok": 25.0}})
     usage = _FakeUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_input_tokens=0, cache_creation_input_tokens=0)
