@@ -1110,6 +1110,8 @@ class BatchRunner:
                     return False
                 exec_failures += 1
                 await self._sleep_unless_stopped(decision.delay_s)
+                if not await self._await_breaker(record):
+                    return False
 
         for i in range(frame_count):
             if not await generate_frame(i):

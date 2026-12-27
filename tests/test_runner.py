@@ -864,6 +864,34 @@ async def test_spent_budget_ends_a_breaker_wait_with_one_alert(tmp_path):
         await store.close()
 
 
+async def test_frame_retry_waits_for_an_open_breaker(tmp_path):
+    """Frame retries went out while the breaker was open, so a short ComfyUI
+    problem parked the sequence that a single image would have sat out."""
+    breaker = CircuitBreaker(now=time.monotonic, failure_threshold=1, cooldown_s=0.5)
+    submitted_at: list[float] = []
+
+    class _Timed(_ScriptedComfy):
+        async def submit(self, graph: dict[str, Any], job_key: str, front: bool = False) -> str:
+            submitted_at.append(time.monotonic())
+            return await super().submit(graph, job_key, front)
+
+    comfy = _Timed(lambda pid, g: _oom(pid) if pid in ("p1", "p2") else _saves_all(pid, g))
+    runner, store = _make_runner(comfy, FakeJudge(), tmp_path / "s.db", concurrency=1, breaker=breaker)
+
+    async def short_sleep(delay: float) -> None:
+        await asyncio.sleep(0.02 if delay < 3600 else delay)
+
+    runner._sleep = short_sleep
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=2)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        assert read_all_records(store)[0].state is AssetState.SAVED
+        waits = [b - a for a, b in zip(submitted_at, submitted_at[1:])]
+        assert waits[0] >= 0.5 and waits[1] >= 1.0  # the cooldown, then twice that
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize(("kind", "generations"), [(AssetKind.SINGLE, 2), (AssetKind.SEQUENCE, 3)])
 async def test_same_check_failing_twice_parks_the_asset(tmp_path, kind, generations):
     """C8: an image that kept failing one check used up every retry on it."""
