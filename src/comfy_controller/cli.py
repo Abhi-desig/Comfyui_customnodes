@@ -362,7 +362,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
 def cmd_regenerate(args: argparse.Namespace) -> int:
     """Make a rejected image again. `approve` is the old name for this."""
     _review(args, SQLiteStore.requeue_for_regeneration)
-    print(f"{args.asset_id} will be regenerated (PENDING). Run `comfyctl resume` to start.")
+    print(f"{args.asset_id} will be regenerated (PENDING). Run `comfyctl resume --config {args.config}` to start.")
     return 0
 
 

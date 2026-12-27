@@ -288,6 +288,7 @@ def test_cli_approve_requeues_for_regeneration_not_saved(tmp_path, capsys):
     rc = main(["approve", "--config", str(cfg_path), "a0"])
     assert rc == 0
     out = capsys.readouterr().out
+    assert f"comfyctl resume --config {cfg_path}" in out
     assert "regenerat" in out.lower()
 
     store = SQLiteStore(db_path)

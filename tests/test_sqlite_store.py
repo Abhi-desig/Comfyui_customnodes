@@ -306,7 +306,7 @@ def test_an_edited_manifest_updates_waiting_rows_and_reports_the_others(tmp_path
         assert err == ""
         return
     assert after == before
-    assert '"ids": ["x"]' in err and "comfyctl regenerate" in err
+    assert '"ids": ["x"]' in err and "comfyctl regenerate --config" in err
 
     if state not in ("claimed", "submitted"):
         run(store.requeue_for_regeneration("x"))

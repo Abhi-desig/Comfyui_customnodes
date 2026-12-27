@@ -265,7 +265,7 @@ class SQLiteStore:
                 "manifest_edits_not_applied",
                 ids=edited,
                 hint="already processed or in progress, so the old inputs stay; once a row is finished, "
-                "`comfyctl regenerate ID` makes it again with the new ones",
+                "`comfyctl regenerate --config CONFIG ID` makes it again with the new ones",
             )
 
     async def claim_next(

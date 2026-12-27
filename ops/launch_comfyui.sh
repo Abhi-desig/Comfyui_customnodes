@@ -153,8 +153,8 @@ command -v "${COMFYUI_PYTHON}" >/dev/null 2>&1 || die "python interpreter not fo
 # the documented trigger for #16312's zombie prompt_worker: an exception
 # raised while scanning RAM usage propagates out of the worker thread and
 # kills it silently, while /system_stats keeps answering 200. Cross-prompt
-# RAM caching also buys nothing here -- this run pushes ~500 DISTINCT
-# assets through, so there is no cache hit rate to protect. Trading a
+# RAM caching also buys nothing here -- every asset in a run is DISTINCT,
+# so there is no cache hit rate to protect. Trading a
 # feature that doesn't help us for a feature that has a known crash path is
 # not a close call. (comfyui_guard_node/ is defense in depth for the same
 # bug in case this flag's behaviour ever changes upstream -- it is not a
