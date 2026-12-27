@@ -441,6 +441,33 @@ async def test_judge_still_down_ends_each_pass_early_and_obeys_a_stop(tmp_path, 
     assert await rejudge_calls("stopped.db", (60.0,)) == 0
 
 
+async def _leave_unjudged(store: SQLiteStore, asset: Asset, output_paths: list[str]) -> None:
+    """A row an earlier run left JUDGE_UNAVAILABLE."""
+    await store.load_batch([asset])
+    await store.claim_next()
+    await store.transition(asset.id, AssetState.JUDGE_UNAVAILABLE, output_paths=output_paths)
+
+
+async def test_rows_with_missing_files_do_not_use_up_the_rejudge_passes(tmp_path, monkeypatch):
+    """Missing files counted as an unanswered judge, so nine old rows ended
+    every pass and the one good image was never judged."""
+    monkeypatch.setattr(runner_module, "_REJUDGE_DELAYS_S", (0.0,))
+    wf = _workflow_json(tmp_path)
+    judge = FakeJudge()
+    runner, store = _make_runner(_ScriptedComfy(_saves_all), judge, tmp_path / "s.db", concurrency=1)
+    runner.config.comfy_output_dir = tmp_path
+    (tmp_path / "good.png").write_bytes(b"png")
+    try:
+        for i in range(4):
+            await _leave_unjudged(store, Asset(id=f"a{i}", workflow=wf), [f"gone{i}.png"])
+        await _leave_unjudged(store, Asset(id="z", workflow=wf), ["good.png"])
+        await asyncio.wait_for(runner.run(), timeout=10.0)
+        assert await store.summary() == {AssetState.SKIPPED_REVIEW: 4, AssetState.SAVED: 1}
+        assert [asset_id for asset_id, _ in judge.calls] == ["z"]
+    finally:
+        await store.close()
+
+
 # -------------------------------------------------------------- kill and resume
 
 

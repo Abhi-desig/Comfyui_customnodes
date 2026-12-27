@@ -928,17 +928,11 @@ class BatchRunner:
     async def _judge_or_park(
         self, asset: Asset, output_paths: list[str], *, prompt_id: str, all_paths: list[str] | None = None
     ) -> QCVerdict | None:
-        """`all_paths`: every output to keep if the judge is down, when judging
-        only one of them, so `_rejudge_unavailable` can finish the job."""
-        resolved = self.resolve_output_paths(output_paths)
-
-        problems = self._unreadable_outputs(resolved)
-        if problems:
-            await self._fail_unreadable_output(asset, output_paths, problems, prompt_id=prompt_id)
-            return None
-
+        """None: the row was finished here. `all_paths`: every output to keep
+        if the judge is down, when judging only one of them, so
+        `_rejudge_unavailable` can finish the job."""
         try:
-            return await self.judge.judge(asset, resolved)
+            return await self._judge_files(asset, output_paths, prompt_id=prompt_id)
         except JudgeUnavailable as exc:
             # Never fail open into auto-approval, and never treat this as the
             # asset having failed the rubric -- it's an infra problem.
@@ -950,6 +944,19 @@ class BatchRunner:
             )
             await self._safe_notify(self.notifier.alert, "Judge unavailable", f"{asset.id}: {exc}")
             return None
+
+    async def _judge_files(self, asset: Asset, output_paths: list[str], *, prompt_id: str) -> QCVerdict | None:
+        """None: a file is missing or unreadable, and the row was finished for
+        that. Raises JudgeUnavailable with the row untouched."""
+        resolved = self.resolve_output_paths(output_paths)
+
+        problems = self._unreadable_outputs(resolved)
+        if problems:
+            await self._fail_unreadable_output(asset, output_paths, problems, prompt_id=prompt_id)
+            return None
+
+        try:
+            return await self.judge.judge(asset, resolved)
         except OSError as exc:
             # The judge got as far as opening the file and the filesystem said
             # no (deleted under us, permission denied, truncated mid-read).
@@ -986,20 +993,22 @@ class BatchRunner:
                 await self._maybe_touch_heartbeat()
                 tried[rec.asset.id] += 1
                 try:
-                    answered = await self._rejudge(rec)
+                    await self._rejudge(rec)
+                    misses = 0
+                except JudgeUnavailable:  # the only miss: the row stays as it is
+                    misses += 1
                 except Exception:  # noqa: BLE001 - one bad row must not cost the morning report
                     log.exception("rejudge.failed", asset_id=rec.asset.id)
-                    answered = False
-                misses = 0 if answered else misses + 1
 
-    async def _rejudge(self, rec: AssetRecord) -> bool:
+    async def _rejudge(self, rec: AssetRecord) -> None:
+        """Raises JudgeUnavailable when the judge is still down."""
         asset, paths = rec.asset, rec.output_paths
         is_sequence = asset.kind is AssetKind.SEQUENCE
         passed = True
         for group in [[p] for p in paths] if is_sequence else [paths]:
-            verdict = await self._judge_or_park(asset, group, prompt_id=rec.comfy_prompt_id or "", all_paths=paths)
+            verdict = await self._judge_files(asset, group, prompt_id=rec.comfy_prompt_id or "")
             if verdict is None:
-                return False
+                return
             if not verdict.passed:
                 passed = False
                 break
@@ -1008,7 +1017,6 @@ class BatchRunner:
         await self.store.transition(
             asset.id, AssetState.SAVED if passed else AssetState.PARKED_APPROVAL, verdict=verdict, output_paths=paths
         )
-        return True
 
     # -------------------------------------------------------------- sequences
 
