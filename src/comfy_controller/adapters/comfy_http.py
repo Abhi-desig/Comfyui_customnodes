@@ -159,9 +159,7 @@ def _conditioning_sources(node: dict[str, Any]) -> list[str]:
     links = _links(node)
     if "positive" in links:  # a node carrying both sides (ControlNet, CFGGuider): stay on this one
         return [links["positive"]]
-    # Core names: conditioning, conditioning_to, cond1... Anything else (a reroute): every way but the negative.
-    named = [i for name, i in links.items() if name.startswith("cond")]
-    return named or [i for name, i in links.items() if name != "negative"]
+    return [i for name, i in links.items() if not name.lower().startswith("neg")]
 
 
 def positive_text_nodes(graph: dict[str, Any]) -> list[str]:
