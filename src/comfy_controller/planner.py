@@ -1,8 +1,8 @@
 """`comfyctl plan`: will this manifest finish by the deadline, and what will it cost?
 
 Reads only the manifest, the rubric and the batch's own SQLite `run_log`/`assets`
-tables -- no network, no GPU. Per-job time is measured from history (p50 and p90,
-because the tail is what overruns a deadline); a workflow with no history needs an
+tables -- no network, no GPU. Per-job time is the GPU seconds ComfyUI reported (p50 and
+p90, because the tail is what overruns a deadline); a workflow with none recorded needs an
 explicit `--assume-seconds`, this module never invents one.
 """
 
@@ -23,16 +23,14 @@ from .models import Asset, AssetKind
 MIN_CONFIDENT_SAMPLES = 5  # below this a p50/p90 is a rough guess, and is flagged as one
 
 # One row per SUBMITTED job: its workflow, its claim (asset_id, attempt), the jobs
-# that claim should have needed (frame_count for a sequence, else 1), and its
-# duration (the gap to the claim's next run_log row: submit, await, judge).
+# that claim should have needed (frame_count for a sequence, else 1), and its GPU
+# seconds (NULL when ComfyUI never reported them, or the run predates recording).
 _HISTORY_SQL = """
 SELECT json_extract(a.asset_json, '$.workflow'), r.asset_id, r.attempt,
        CASE WHEN json_extract(a.asset_json, '$.kind') = 'sequence'
             THEN max(1, coalesce(json_extract(a.asset_json, '$.frame_count'), 1)) ELSE 1 END,
-       r.next_ts - r.ts
-FROM (SELECT asset_id, attempt, ts, state,
-             LEAD(ts) OVER (PARTITION BY asset_id, attempt ORDER BY ts) AS next_ts
-      FROM run_log) r
+       r.duration
+FROM run_log r
 JOIN assets a ON a.id = r.asset_id
 WHERE r.state = 'submitted'
 """
@@ -40,7 +38,7 @@ WHERE r.state = 'submitted'
 
 class PlanError(RuntimeError):
     """Bad inputs: an unparsable --deadline, an empty manifest, or a workflow with
-    no history and no --assume-seconds."""
+    no recorded GPU time and no --assume-seconds."""
 
 
 @dataclass(frozen=True)
@@ -107,7 +105,7 @@ def build_plan(
     assume_seconds: float | None = None,
     gpu_hourly_rate: float | None = None,
     deadline_hours: float | None = None,
-    history_concurrency: int = 1,
+    history_concurrency: int = 1,  # ignored; cli.py still passes it, drop the two together
 ) -> Plan:
     if not assets:
         raise PlanError("no assets to plan for -- pass a non-empty manifest")
@@ -122,8 +120,8 @@ def build_plan(
     missing = sorted(wf for wf in naive if not any(r[4] is not None for r in history.get(wf, [])))
     if missing and assume_seconds is None:
         raise PlanError(
-            "no per-job duration history for: " + ", ".join(missing)
-            + " -- pass --assume-seconds to plan a workflow with no track record yet."
+            "no recorded GPU time for: " + ", ".join(missing)
+            + " -- pass --assume-seconds to plan a workflow this version has not run yet."
         )
 
     workflows: list[WorkflowPlan] = []
@@ -134,11 +132,8 @@ def build_plan(
         claims = {(r[1], r[2]): r[3] for r in rows}
         retry = max(1.0, len(rows) / sum(claims.values())) if claims else 1.0
         if durations:
-            # A logged job time includes waiting behind the other workers' jobs in
-            # ComfyUI's one queue, so each GPU second shows up ~concurrency times.
-            share = max(1, history_concurrency)
-            p50 = statistics.median(durations) / share
-            p90 = (statistics.quantiles(durations, n=10, method="inclusive")[-1] if len(durations) > 1 else durations[0]) / share
+            p50 = statistics.median(durations)
+            p90 = statistics.quantiles(durations, n=10, method="inclusive")[-1] if len(durations) > 1 else durations[0]
         else:
             p50 = p90 = assume_seconds
         if len(durations) < MIN_CONFIDENT_SAMPLES:
@@ -146,9 +141,10 @@ def build_plan(
             warnings.append(f"{wf}: {source} -- duration and retry numbers are a rough guess.")
         workflows.append(WorkflowPlan(wf, naive[wf] * retry, len(durations), p50, p90, retry))
 
-    # One ComfyUI runs one job at a time, so wall time is the serial sum of job
+    # One ComfyUI runs one job at a time, so wall time is the serial sum of GPU
     # times; controller concurrency does not shorten it.
-    # shortcut: history is assumed to have run at today's concurrency; use real GPU seconds once run_log.duration is recorded (phase 5)
+    # shortcut: assumes judging overlaps generation, which needs concurrency > 1; add
+    # judge time once run_log records it.
     hours_p50 = sum(w.jobs * w.p50_s for w in workflows) / 3600.0
     hours_p90 = sum(w.jobs * w.p90_s for w in workflows) / 3600.0
 
@@ -204,7 +200,7 @@ def render_text(plan: Plan) -> str:
             f"  {w.workflow}: {w.jobs:.1f} job(s) (retry x{w.retry_multiplier:.2f})  "
             f"p50 {w.p50_s:.0f}s  p90 {w.p90_s:.0f}s  (n={w.samples})"
         )
-    lines.append(f"wall-clock estimate (serial): {plan.hours_p50:.2f}h p50 - {plan.hours_p90:.2f}h p90")
+    lines.append(f"wall-clock estimate (one GPU, judging not included): {plan.hours_p50:.2f}h p50 - {plan.hours_p90:.2f}h p90")
     lines.append(f"judge cost estimate: ${plan.judge_usd:.2f} ({plan.judge_calls:.0f} API call(s), assumed tokens)")
     gpu = f"${plan.gpu_usd:.2f} at p90" if plan.gpu_usd is not None else "n/a (pass --gpu-hourly-rate)"
     lines.append(f"gpu cost estimate: {gpu}")

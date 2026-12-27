@@ -58,6 +58,7 @@ def _seed_attempt(
     t0: float,
     submission_gaps: list[float],
     final_gap: float,
+    gpu_s: float | None = 10.0,
     final_state: str = "saved",
     verdict_summary: str | None = "pass",
 ) -> None:
@@ -66,9 +67,8 @@ def _seed_attempt(
     after the previous row), then one terminal transition row `final_gap`
     seconds after the last SUBMITTED row.
 
-    planner.py measures a job's duration as the gap from its own SUBMITTED
-    row to whatever comes next -- for a single-submission attempt, that is
-    exactly `final_gap`, which is what most tests below control directly.
+    planner.py reads a job's GPU seconds (`gpu_s`) off its own SUBMITTED row.
+    The gaps also hold queue wait and judging, and must not reach a plan.
     """
     ts = t0
     conn.execute(
@@ -78,8 +78,8 @@ def _seed_attempt(
     for gap in submission_gaps:
         ts += gap
         conn.execute(
-            "INSERT INTO run_log (asset_id, attempt, ts, state) VALUES (?, ?, ?, 'submitted')",
-            (asset_id, attempt, ts),
+            "INSERT INTO run_log (asset_id, attempt, ts, state, duration) VALUES (?, ?, ?, 'submitted', ?)",
+            (asset_id, attempt, ts, gpu_s),
         )
     ts += final_gap
     conn.execute(
@@ -88,8 +88,9 @@ def _seed_attempt(
     )
 
 
-def _seed(db_path: Path, durations: list[float], wf: str = "wf.json") -> list[Asset]:
-    """One single-submission attempt per duration; returns the seeded assets."""
+def _seed(db_path: Path, durations: list[float | None], wf: str = "wf.json") -> list[Asset]:
+    """One single-submission attempt per GPU duration, each waiting 240 s for
+    its result behind other workers' jobs; returns the seeded assets."""
     conn = sqlite3.connect(db_path)
     try:
         assets = []
@@ -97,7 +98,7 @@ def _seed(db_path: Path, durations: list[float], wf: str = "wf.json") -> list[As
             asset = Asset(id=f"a{i}", workflow=wf)
             assets.append(asset)
             _seed_asset(conn, asset)
-            _seed_attempt(conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=d)
+            _seed_attempt(conn, asset.id, attempt=1, t0=0.0, submission_gaps=[1.0], final_gap=240.0, gpu_s=d)
         conn.commit()
     finally:
         conn.close()
@@ -154,6 +155,18 @@ def test_empty_history_falls_back_to_assume_seconds(tmp_path):
     assert wf_plan.p50_s == wf_plan.p90_s == 42.0
     assert wf_plan.retry_multiplier == 1.0
     assert any("no history" in w for w in plan.warnings)
+
+
+def test_history_without_gpu_times_is_a_guess_not_a_measurement(tmp_path):
+    """Runs made before GPU seconds were recorded only hold submit-to-result gaps."""
+    db_path = _make_db(tmp_path)
+    assets = _seed(db_path, [None] * 10)
+    with pytest.raises(PlanError, match="assume-seconds"):
+        build_plan(assets, db_path=db_path, rubric=_rubric())
+
+    plan = build_plan(assets, db_path=db_path, rubric=_rubric(), assume_seconds=42.0)
+    assert plan.hours_p90 == pytest.approx(10 * 42 / 3600)
+    assert any("42s/job assumed" in w and "rough guess" in w for w in plan.warnings)
 
 
 def test_no_history_db_file_at_all(tmp_path):
@@ -411,32 +424,24 @@ def test_cmd_plan_refuses_a_missing_rubric(tmp_path, capsys):
 
 
 def test_concurrency_does_not_change_wall_time(tmp_path, capsys):
-    """One ComfyUI runs one job at a time: the config's concurrency must not
-    shrink the estimate (it used to divide by it)."""
+    """M11: last night 4 workers ran 40 jobs of 60 s GPU each and logged ~240 s
+    per job, waiting in ComfyUI's one queue. 40 more take 40 min whatever the
+    concurrency is now, so a 1 h deadline fits; it used to be divided out of the
+    logged waits, which said 2.7 h as soon as concurrency changed to 1."""
     wf = _write_workflow(tmp_path)
+    _seed(_make_db(tmp_path, "batch.db"), [60.0] * 40, wf=str(wf))
     manifest = tmp_path / "m.yaml"
-    manifest.write_text(yaml.safe_dump([{"id": f"a{i}", "workflow": str(wf)} for i in range(8)]))
+    manifest.write_text(yaml.safe_dump([{"id": f"n{i}", "workflow": str(wf)} for i in range(40)]))
 
     hours = []
     for concurrency in (1, 4):
         argv = ["plan", "--config", str(_write_config(tmp_path, concurrency)), str(manifest)]
-        assert cli.main([*argv, "--assume-seconds", "60", "--json"]) == 0
+        assert cli.main([*argv, "--hours", "1", "--json"]) == 0
         data = json.loads(capsys.readouterr().out)
+        assert data["verdict"] == "comfortable"
         hours.append((data["hours_p50"], data["hours_p90"]))
     assert hours[0] == hours[1]
-    assert hours[0][1] == pytest.approx(8 * 60 / 3600)
-
-
-def test_history_logged_at_concurrency_counts_each_gpu_second_once(tmp_path):
-    """Last night: 4 workers, 60 s of GPU per job, one ComfyUI queue. Each logged
-    job time is ~240 s (waiting behind the other 3). 40 jobs really took 40 min,
-    so a 1 h deadline fits -- summing the raw logged times would say 2.7 h."""
-    db = _make_db(tmp_path)
-    _seed(db, [240.0] * 40)
-    new = [Asset(id=f"n{i}", workflow="wf.json") for i in range(40)]
-    plan = build_plan(new, db_path=db, rubric=RubricConfig(), deadline_hours=1.0, history_concurrency=4)
-    assert plan.hours_p90 == pytest.approx(40 * 60 / 3600)
-    assert plan.verdict == "comfortable"
+    assert hours[0][1] == pytest.approx(40 * 60 / 3600)
 
 
 def test_cmd_plan_missing_assume_seconds_errors_via_main(tmp_path, capsys):
