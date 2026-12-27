@@ -422,6 +422,17 @@ async def test_templated_evidence_raises_judge_unavailable(asset: Asset, clean_i
         await judge.judge(asset, [clean_image])
 
 
+async def test_the_judge_is_asked_for_short_answers(asset: Asset, clean_image: Path) -> None:
+    """Replies are most of the bill. The shortest answer the prompt allows must still count as evidence."""
+    shortest = QCVerdict(checks=[CheckResult(name=c.name, evidence="a b c d e", passed=True) for c in CHECKS])
+    judge, client = make_judge([shortest])
+    assert (await judge.judge(asset, [clean_image])).passed
+
+    system = client.messages.requests[0]["system"][0]["text"]
+    assert "5 to 15 words" in system
+    assert "only when a check fails; otherwise leave it an empty string" in system
+
+
 async def test_prefilter_rejection_skips_the_api_entirely(asset: Asset, tmp_path: Path) -> None:
     black = tmp_path / "black.png"
     Image.new("RGB", (256, 256), color=(0, 0, 0)).save(black)
