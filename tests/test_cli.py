@@ -118,6 +118,16 @@ def test_config_rejects_unknown_top_level_field(tmp_path):
         AppConfig.load(cfg_path)
 
 
+@pytest.mark.parametrize("section, typo", [
+    ("budget", "max_judge_usb"), ("supervisor", "stall_timeout_s"), ("breaker", "failure_treshold"),
+])
+def test_config_rejects_a_mistyped_nested_field(tmp_path, section, typo):
+    """`budget: {max_judge_usb: 100}` used to load with no spending limit at all."""
+    cfg_path = _write_yaml(tmp_path / "cfg.yaml", {"judge_backend": "fake", section: {typo: 100}})
+    with pytest.raises(ConfigError, match=typo):
+        AppConfig.load(cfg_path)
+
+
 # -------------------------------------------------------------------- manifest
 
 

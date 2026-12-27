@@ -43,12 +43,16 @@ class ConfigError(RuntimeError):
 
 
 class BudgetConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     max_wall_clock_s: float | None = None
     max_gpu_seconds: float | None = None
     max_judge_usd: float | None = None
 
 
 class SupervisorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     stall_timeout: float = 600.0
     canary_timeout: float = 30.0
     hard_ceiling: float = 2700.0
@@ -63,6 +67,8 @@ class SupervisorConfig(BaseModel):
 
 
 class BreakerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     failure_threshold: int = 5
     cooldown_s: float = 300.0
 
