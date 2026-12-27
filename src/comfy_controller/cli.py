@@ -248,6 +248,8 @@ async def _run_batch(config_path: str, manifest_path: str | None) -> int:
 
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _on_sigterm)
     try:
+        if cfg.judge_backend == "fake":
+            await runner.notifier.alert("FAKE JUDGE", "Dry run: every image passes without being looked at.")
         finished = await runner.run(assets)
     finally:
         # Order matters. The notifier flushes LAST-but-one because its

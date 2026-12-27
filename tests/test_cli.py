@@ -404,7 +404,7 @@ def test_cli_refuses_the_fake_judge_without_the_env_var(tmp_path, monkeypatch, c
     assert "COMFYCTL_ALLOW_FAKE_JUDGE=1" in capsys.readouterr().err
 
 
-async def test_cli_run_end_to_end_then_resume(tmp_path, monkeypatch):
+async def test_cli_run_end_to_end_then_resume(tmp_path, monkeypatch, capsys):
     """Exercises the CLI's own wiring (`cli._run_batch`, which `cmd_run` and
     `resume` both call) against a real FakeComfy server. This calls the
     async entry point directly rather than going through `main()`'s argv
@@ -432,6 +432,7 @@ async def test_cli_run_end_to_end_then_resume(tmp_path, monkeypatch):
         )
 
         assert await cli_module._run_batch(str(cfg_path), str(manifest)) == cli_module.EXIT_FINISHED
+        assert "FAKE JUDGE" in capsys.readouterr().out
 
         store = SQLiteStore(db_path)
         summary = await store.summary()
