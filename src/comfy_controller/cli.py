@@ -336,8 +336,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
     cfg = AppConfig.load(args.config)
     assets = load_manifest(args.manifest, workflow_dir=cfg.workflow_dir, max_frame_count=cfg.max_frame_count)
 
-    rubric_path = Path(cfg.rubric_path)
-    rubric = RubricConfig.from_yaml(rubric_path) if rubric_path.exists() else RubricConfig()
+    rubric = RubricConfig.from_yaml(cfg.rubric_path)
 
     plan = build_plan(
         assets,

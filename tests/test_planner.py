@@ -374,7 +374,7 @@ def _write_config(tmp_path: Path, concurrency: int = 2) -> Path:
             {
                 "judge_backend": "fake",
                 "db_path": str(tmp_path / "batch.db"),
-                "rubric_path": str(tmp_path / "no-such-rubric.yaml"),
+                "rubric_path": str(Path(__file__).parents[1] / "config/rubric.yaml"),
                 "concurrency": concurrency,
             }
         )
@@ -398,6 +398,16 @@ def test_cmd_plan_end_to_end(tmp_path, capsys):
     assert code == 0
     assert data["workflows"][0]["workflow"] == str(wf)
     assert data["verdict"] == "no_deadline"
+
+
+def test_cmd_plan_refuses_a_missing_rubric(tmp_path, capsys):
+    """It used to plan with an empty rubric and promise $0.00 of judge cost."""
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(yaml.safe_dump([{"id": "a0", "workflow": str(_write_workflow(tmp_path))}]))
+    config = tmp_path / "c.yaml"
+    config.write_text(yaml.safe_dump({"judge_backend": "fake", "rubric_path": str(tmp_path / "gone.yaml")}))
+    assert cli.main(["plan", "--config", str(config), str(manifest), "--assume-seconds", "30"]) == 1
+    assert "gone.yaml" in capsys.readouterr().err
 
 
 def test_concurrency_does_not_change_wall_time(tmp_path, capsys):
