@@ -286,6 +286,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         asyncio.run(collect_votes(todo, rubric, client, votes, cache_path))
 
     chosen = blocked = None
+    disproved = set()
     for model in models:  # cheapest first
         answers = [(i, votes[i.key, model, version][:n]) for i in images]
         answers = [(i, v) for i, v in answers if len(v) == n]
@@ -296,30 +297,33 @@ def run(args: argparse.Namespace, client: Any) -> int:
             missed = _cell(r["missed"], r["human_failures"], r["miss_rate_95"])
             rejected = _cell(r["false_rejects"], r["human_passes"], r["false_reject_rate_95"])
             print(f"  {check:24}{missed:24}{rejected:24}{problem_with(r, args.target) or 'OK'}")
+        # Refused images are often the hard ones, so numbers without them flatter the model.
+        unanswered = [i.path.name for i in images if len(votes[i.key, model, version]) < n]
+        accurate = not any(problem_with(r, args.target) for r in rows.values())
+        if not unanswered and not accurate:
+            disproved.add(model)
         if chosen or blocked:
             continue
-        # Refused images are often the hard ones, so numbers without them flatter the model.
-        if unanswered := [i.path.name for i in images if len(votes[i.key, model, version]) < n]:
+        if unanswered:
             blocked = model, unanswered
-        elif not any(problem_with(r, args.target) for r in rows.values()):
+        elif accurate:
             chosen = model, len(answers), rows
-
-    if blocked:
-        model, unanswered = blocked
-        print(f"\n{model} did not answer for {len(unanswered)} images: {', '.join(unanswered)}")
-        print("Nothing was decided. Run the same command again, or remove those rows if they keep failing.")
-        return 1
 
     out = args.rubric.parent / "judge_calibration.yaml"
     if chosen is None:
-        print(f"\nNo model is proven to miss less than {args.target:.0%} on every check. No model was approved.")
+        if blocked:
+            model, unanswered = blocked
+            print(f"\n{model} did not answer for {len(unanswered)} images: {', '.join(unanswered)}")
+            print("No model was approved. Run the same command again, or remove those rows if they keep failing.")
+        else:
+            print(f"\nNo model is proven to miss less than {args.target:.0%} on every check. No model was approved.")
         if out.exists():
             approved = (yaml.safe_load(out.read_text()) or {}).get("model")
-            if approved in models:
+            if approved in disproved:
                 out.unlink()
                 print(f"Deleted {out}: it approved {approved}, which this run does not support.")
             else:
-                print(f"{out} still approves {approved}, which was not part of this run.")
+                print(f"{out} still approves {approved}, which this run did not test completely.")
         return 1
     model, count, rows = chosen
     result = {

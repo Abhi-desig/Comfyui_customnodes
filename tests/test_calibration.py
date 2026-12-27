@@ -179,6 +179,15 @@ def test_approval_of_a_model_not_in_this_run_is_kept(tmp_path: Path, capsys: pyt
     assert f"still approves {DEAR}" in capsys.readouterr().out
 
 
+def test_disproved_approval_is_deleted_even_if_another_model_has_a_gap(tmp_path: Path) -> None:
+    s = Setup(tmp_path)
+    s.out.write_text(yaml.safe_dump({"model": CHEAP}))
+
+    assert s.run(FakeClient(s.truth, blind=(CHEAP,), refuse_after={DEAR: 55 * 3 - 1}), "--yes") == 1
+
+    assert not s.out.exists()
+
+
 @pytest.mark.parametrize("blind", [(), (CHEAP,)])
 def test_unanswered_images_block_approval(tmp_path: Path, capsys: pytest.CaptureFixture[str], blind: tuple[str, ...]) -> None:
     """One vote short on the last image, from the model that would otherwise be decided next."""
