@@ -28,7 +28,7 @@ import yaml
 from PIL import Image
 
 from .adapters import prefilter
-from .adapters.claude_judge import ClaudeJudge, CostTracker, RubricConfig
+from .adapters.claude_judge import ClaudeJudge, CostTracker, RubricConfig, build_client
 from .models import Asset
 from .ports import JudgeUnavailable
 
@@ -279,9 +279,7 @@ def run(args: argparse.Namespace, client: Any) -> int:
         if client is None:
             if not (api_key := os.environ.get("ANTHROPIC_API_KEY")):
                 raise CalibrationError("ANTHROPIC_API_KEY is not set")
-            import anthropic
-
-            client = anthropic.AsyncAnthropic(api_key=api_key)
+            client = build_client(api_key)
         asyncio.run(collect_votes(todo, rubric, client, votes, cache_path))
 
     chosen = None

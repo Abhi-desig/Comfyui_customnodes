@@ -48,14 +48,15 @@ class FakeClient:
         self.truth, self.blind, self.fail_after = truth, blind, fail_after
         self.calls: Counter[str] = Counter()
 
-    async def parse(self, *, model: str, messages: list[dict[str, Any]], **_: Any) -> Any:
+    async def create(self, *, model: str, messages: list[dict[str, Any]], **_: Any) -> Any:
         if self.fail_after is not None and self.calls.total() >= self.fail_after:
             raise KeyboardInterrupt
         self.calls[model] += 1
         image = base64.b64decode(messages[0]["content"][0]["source"]["data"])
         labels = {c: True for c in CHECKS} if model in self.blind else self.truth[image]
         checks = [CheckResult(name=c, evidence="described in enough detail", passed=p) for c, p in labels.items()]
-        return SimpleNamespace(stop_reason="end_turn", parsed_output=QCVerdict(checks=checks), usage=None)
+        text = SimpleNamespace(type="text", text=QCVerdict(checks=checks).model_dump_json())
+        return SimpleNamespace(stop_reason="end_turn", content=[text], usage=None)
 
 
 class Setup:
