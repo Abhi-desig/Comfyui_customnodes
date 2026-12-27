@@ -294,10 +294,14 @@ def _first_seed(record: AssetRecord) -> int | None:
     return (record.asset.seed or 0) + record.regenerations * _REGENERATE_SEED_STEP
 
 
+def _judge_was_split(verdict: QCVerdict) -> bool:
+    return "_low_confidence" in verdict.failed_checks
+
+
 def _needs_a_person(verdict: QCVerdict) -> bool:
     """Judge couldn't agree with itself, or failed with nothing fixable to
     try -- either way this needs a human, not a bounded auto-retry."""
-    return "_low_confidence" in verdict.failed_checks or verdict.fix.action == "none"
+    return _judge_was_split(verdict) or verdict.fix.action == "none"
 
 
 def _repeated_failure(counts: Counter[str], verdict: QCVerdict) -> ExecutionError | None:
@@ -1159,12 +1163,22 @@ class BatchRunner:
         def all_frames() -> list[str]:
             return [frame_paths[i] for i in range(frame_count)]
 
+        async def park_frame(i: int, verdict: QCVerdict, error: ExecutionError | None) -> None:
+            log.info("sequence.frame_needs_a_person", asset_id=asset.id, frame_index=i, failed=verdict.failed_checks)
+            await self.store.transition(
+                asset.id, AssetState.PARKED_APPROVAL, error=error, verdict=verdict, output_paths=all_frames()
+            )
+            await self._mark_progress_and_check_milestones()
+
         failed_checks: defaultdict[int, Counter[str]] = defaultdict(Counter)  # per frame
         failed_frames = set()
         for i in range(frame_count):
             verdict = await self._judge_or_park(asset, [frame_paths[i]], prompt_id="", all_paths=all_frames())
             if verdict is None:
                 await self._mark_progress_and_check_milestones()
+                return
+            if _judge_was_split(verdict):  # as for a single image: a person decides
+                await park_frame(i, verdict, None)
                 return
             if not verdict.passed:
                 failed_frames.add(i)
@@ -1211,11 +1225,8 @@ class BatchRunner:
                         repeated = _repeated_failure(failed_checks[step.frame_index], verdict)
                         if repeated is not None:
                             repeated.exception_message = f"frame {step.frame_index} {repeated.exception_message}"
-                            await self.store.transition(
-                                asset.id, AssetState.PARKED_APPROVAL, error=repeated, verdict=verdict,
-                                output_paths=all_frames(),
-                            )
-                            await self._mark_progress_and_check_milestones()
+                        if repeated is not None or _judge_was_split(verdict):
+                            await park_frame(step.frame_index, verdict, repeated)
                             return
                         newly_failed.add(step.frame_index)
                         frame_fixes[step.frame_index] = verdict.fix

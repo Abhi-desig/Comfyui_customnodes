@@ -1351,14 +1351,32 @@ async def test_same_check_failing_twice_parks_the_asset(tmp_path, kind, generati
         await store.close()
 
 
+@pytest.mark.parametrize("repaired_first", [False, True])
+async def test_a_split_judge_parks_the_sequence_instead_of_paying_for_a_frame(tmp_path, repaired_first):
+    judge = FakeJudge()
+    if repaired_first:
+        judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="reseed"))  # frame 0
+        judge.queue_pass()  # frame 1
+    judge.queue_fail(name="_low_confidence", fix=FixProposal(action="reseed"))
+    comfy = _ScriptedComfy(_saves_all)
+    runner, store = _make_runner(comfy, judge, tmp_path / "s.db", concurrency=1)
+    try:
+        asset = Asset(id="s0", kind=AssetKind.SEQUENCE, workflow=_workflow_json(tmp_path), frame_count=2)
+        await asyncio.wait_for(runner.run([asset]), timeout=10.0)
+        rec = read_all_records(store)[0]
+        assert (rec.state, comfy._n, runner._done_count) == (AssetState.PARKED_APPROVAL, 2 + repaired_first, 1)
+        assert rec.last_verdict.failed_checks == ["_low_confidence"]
+        assert len(rec.output_paths) == 2
+        await store.accept("s0")
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("kind", list(AssetKind))
 async def test_regenerate_makes_a_different_image_under_a_new_job_key(tmp_path, kind):
     """M8 + H12: it remade the rejected image, from the same seed and job_key."""
     judge = FakeJudge()
     judge.queue_fail(name="_low_confidence", fix=FixProposal(action="none"))
-    if kind is AssetKind.SEQUENCE:  # its frames are repaired first
-        for _ in range(3):
-            judge.queue_fail(name="anatomy_correct", fix=FixProposal(action="none"))
     comfy = _ScriptedComfy(_saves_all)
     asset = Asset(id="a0", kind=kind, workflow=_workflow_json(tmp_path), seed=7, frame_count=2)
     store = None
