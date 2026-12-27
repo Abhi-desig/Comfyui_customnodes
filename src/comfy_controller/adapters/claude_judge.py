@@ -464,6 +464,8 @@ class ClaudeJudge:
             for c in self._config.checks
             if c.decided_by == "code"
         ]
+        if not self._asked:  # code decides everything
+            return self._combine([QCVerdict(checks=measured)])
         images = [_encode_image_block(p, self._config.max_image_edge_px) for p in image_paths]
         now = asyncio.get_running_loop().time()
         deadline = now + _MAX_CALL_S

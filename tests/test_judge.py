@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import hashlib
 import io
 import json
@@ -510,6 +511,14 @@ async def test_a_failed_code_check_fails_the_image_and_tries_a_new_seed(asset: A
     judge, _ = make_judge([_anatomy(False)], _code_rubric("lighting_quality"))
     verdict = await judge.judge(asset, [blown_out])
     assert (verdict.failed_checks, verdict.fix.action) == (["lighting_quality", "anatomy_correct"], "none")
+
+
+async def test_claude_is_not_called_when_code_decides_everything(asset: Asset, clean_image: Path, blown_out: Path) -> None:
+    config = _code_rubric("lighting_quality")
+    judge, client = make_judge([], dataclasses.replace(config, checks=config.checks[:1]))
+    assert (await judge.judge(asset, [clean_image])).passed
+    assert (await judge.judge(asset, [blown_out])).failed_checks == ["lighting_quality"]
+    assert client.messages.call_count == 0
 
 
 async def test_every_image_has_to_pass_a_code_check(asset: Asset, clean_image: Path, blown_out: Path) -> None:
